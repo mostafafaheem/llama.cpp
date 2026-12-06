@@ -297,8 +297,6 @@ public:
 
     virtual bool is_view_like_alias_of(int node_idx, const std::string & view_src_name) const override;
 
-    virtual std::string get_input_view_src_name(int node_idx, const std::string & name) const override;
-
     virtual const std::string & get_op_type() const override;
 
     virtual const std::string & get_op_type(int node_idx) const override;
@@ -336,6 +334,10 @@ public:
 
     virtual const std::map<std::string, std::shared_ptr<ov::Node>> & get_model_weights() const override {
         return m_model_weights;
+    }
+
+    virtual const std::vector<ov::frontend::ggml::ModelWeightViewOp> & get_model_weight_views() const override {
+        return m_model_weight_views;
     }
 
     virtual std::set<std::string> get_model_output_names() const override { return m_model_output_names; }
@@ -840,6 +842,7 @@ private:
     std::map<std::string, ov::frontend::ggml::ModelInputInfo> m_model_inputs;
     std::map<std::string, ov::frontend::ggml::ModelExtraInputInfo> m_model_extra_inputs;
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_weights;
+    std::vector<ov::frontend::ggml::ModelWeightViewOp> m_model_weight_views;
     std::map<std::string, ggml_tensor *> m_model_outputs;
     std::set<std::string> m_model_output_names;
     // The output set the compiled model was built from, for has_same_graph_io().
