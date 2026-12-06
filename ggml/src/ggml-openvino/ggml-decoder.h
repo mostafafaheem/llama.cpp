@@ -297,6 +297,8 @@ public:
 
     virtual bool is_view_like_alias_of(int node_idx, const std::string & view_src_name) const override;
 
+    virtual std::string get_input_view_src_name(int node_idx, const std::string & name) const override;
+
     virtual const std::string & get_op_type() const override;
 
     virtual const std::string & get_op_type(int node_idx) const override;

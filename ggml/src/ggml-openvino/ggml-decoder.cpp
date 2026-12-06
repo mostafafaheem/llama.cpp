@@ -2923,8 +2923,9 @@ size_t GgmlOvDecoder::get_view_input_src_offset(int node_idx, const std::string 
     if (it != m_node_info_list[node_idx].node_inputs_views.end()) {
         if (view_index < it->second.size()) {
             auto * view_tensor = it->second[view_index].second;
-            if (view_tensor && view_tensor->src[0]) {
-                return view_tensor->src[0]->view_offs;
+            auto * src_tensor = view_tensor ? (view_tensor->src[0] ? view_tensor->src[0] : view_tensor->view_src) : nullptr;
+            if (src_tensor) {
+                return src_tensor->view_offs;
             }
         }
     }
@@ -2950,8 +2951,9 @@ std::vector<size_t> GgmlOvDecoder::get_view_input_src_stride(int node_idx,
     if (it != m_node_info_list[node_idx].node_inputs_views.end()) {
         if (view_index < it->second.size()) {
             auto * view_tensor = it->second[view_index].second;
-            if (view_tensor && view_tensor->src[0]) {
-                return get_stride(view_tensor->src[0]);
+            auto * src_tensor = view_tensor ? (view_tensor->src[0] ? view_tensor->src[0] : view_tensor->view_src) : nullptr;
+            if (src_tensor) {
+                return get_stride(src_tensor);
             }
         }
     }
@@ -2975,8 +2977,9 @@ ov::Shape GgmlOvDecoder::get_view_input_src_ggml_shape(int node_idx,
     if (it != m_node_info_list[node_idx].node_inputs_views.end()) {
         if (view_index < it->second.size()) {
             auto * view_tensor = it->second[view_index].second;
-            if (view_tensor && view_tensor->src[0]) {
-                return get_shape(view_tensor->src[0]);
+            auto * src_tensor = view_tensor ? (view_tensor->src[0] ? view_tensor->src[0] : view_tensor->view_src) : nullptr;
+            if (src_tensor) {
+                return get_shape(src_tensor);
             }
         }
     }
@@ -3013,8 +3016,8 @@ ov::PartialShape GgmlOvDecoder::get_view_input_src_ov_shape(int node_idx,
     if (it != m_node_info_list[node_idx].node_inputs_views.end()) {
         if (view_index < it->second.size()) {
             auto * view_tensor = it->second[view_index].second;
-            if (view_tensor && view_tensor->src[0]) {
-                auto * src_tensor = view_tensor->src[0];
+            auto * src_tensor = view_tensor ? (view_tensor->src[0] ? view_tensor->src[0] : view_tensor->view_src) : nullptr;
+            if (src_tensor) {
                 ov::PartialShape shape = ov::PartialShape{get_shape(src_tensor)};
 
                 // Check if this tensor has a dynamic dimension
@@ -3047,9 +3050,36 @@ std::string GgmlOvDecoder::get_view_input_src_name(int node_idx, const std::stri
     if (it != m_node_info_list[node_idx].node_inputs_views.end()) {
         if (view_index < it->second.size()) {
             auto * view_tensor = it->second[view_index].second;
-            if (view_tensor && view_tensor->src[0]) {
-                return get_tensor_ov_name(m_cgraph, view_tensor->src[0]);
+            if (view_tensor) {
+                auto * base = view_tensor->src[0] ? view_tensor->src[0] : view_tensor->view_src;
+                if (base) {
+                    if (is_rope_freqs_weight(base->view_src ? base->view_src : base, m_node_info_list[node_idx].node)) {
+                        return "rope_freqs.weight";
+                    }
+                    if (base->flags & GGML_TENSOR_FLAG_INPUT) {
+                        return get_tensor_graph_input_ov_name(this, m_cgraph, base, m_node_info_list[node_idx].node);
+                    }
+                    return get_tensor_ov_name(m_cgraph, base);
+                }
             }
+        }
+    }
+    return "";
+}
+
+std::string GgmlOvDecoder::get_input_view_src_name(int node_idx, const std::string & name) const {
+    auto it = m_node_info_list[node_idx].node_inputs.find(name);
+    if (it != m_node_info_list[node_idx].node_inputs.end()) {
+        auto * src = it->second;
+        auto * base = src->view_src ? src->view_src : (src->src[0] ? src->src[0] : nullptr);
+        if (base) {
+            if (is_rope_freqs_weight(base->view_src ? base->view_src : base, m_node_info_list[node_idx].node)) {
+                return "rope_freqs.weight";
+            }
+            if (base->flags & GGML_TENSOR_FLAG_INPUT) {
+                return get_tensor_graph_input_ov_name(this, m_cgraph, base, m_node_info_list[node_idx].node);
+            }
+            return get_tensor_ov_name(m_cgraph, base);
         }
     }
     return "";
