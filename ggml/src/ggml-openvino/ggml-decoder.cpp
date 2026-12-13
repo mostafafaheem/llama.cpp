@@ -3441,13 +3441,25 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             }
             break;
         case GGML_OP_MUL:
-        case GGML_OP_MUL_MAT:
             m_node_dynamic_dims[node] = -1;
             if (m_node_dynamic_dims[node->src[0]] != -1) {
                 m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[0]];
             }
             if (m_node_dynamic_dims[node->src[1]] != -1) {
                 m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
+            }
+            break;
+        case GGML_OP_MUL_MAT:
+            m_node_dynamic_dims[node] = -1;
+            if (m_node_dynamic_dims[node->src[0]] != -1) {
+                const int d = m_node_dynamic_dims[node->src[0]];
+                m_node_dynamic_dims[node] = (d == 0) ? -1 : (d == 1 ? 0 : d);
+            }
+            if (m_node_dynamic_dims[node->src[1]] != -1) {
+                const int d = m_node_dynamic_dims[node->src[1]];
+                if (d != 0) {
+                    m_node_dynamic_dims[node] = d;
+                }
             }
             break;
         case GGML_OP_PERMUTE:
@@ -3689,12 +3701,14 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 GGML_LOG_WARN("ggml-openvino: different dynamic dims for CONCAT node '%s', src[0]: '%s', src[1]: '%s'\n",
                               node->name, node->src[0]->name, node->src[1]->name);
             }
-            m_node_dynamic_dims[node] = axis;
+            m_node_dynamic_dims[node] = -1;
             for (int i = 0; i < 2; ++i) {
                 const int dynamic_axis = m_node_dynamic_dims[node->src[i]];
-                if (dynamic_axis != -1 && dynamic_axis != axis) {
+                if (dynamic_axis != -1) {
                     m_node_dynamic_dims[node] = dynamic_axis;
-                    break;
+                    if (dynamic_axis != axis) {
+                        break;
+                    }
                 }
             }
             break;
@@ -3773,6 +3787,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             if (m_node_dynamic_dims[node->src[1]] != -1) {
                 const bool is_2D = node->op_params[6] == 1;
                 const int src_dyn = m_node_dynamic_dims[node->src[1]];
+                bool is_batch = false;
                 if (is_2D) {
                     if (src_dyn == 0) {
                         m_node_dynamic_dims[node] = 1;  // IW -> OW
@@ -3780,18 +3795,24 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                         m_node_dynamic_dims[node] = 2;  // IH -> OH
                     } else if (src_dyn == 3) {
                         m_node_dynamic_dims[node] = 3;  // N  -> N
+                        is_batch = true;
                     }
                 } else {
                     if (src_dyn == 0) {
                         m_node_dynamic_dims[node] = 1;  // IW -> OW
                     } else if (src_dyn == 2) {
                         m_node_dynamic_dims[node] = 2;  // N  -> N  (1D: b->ne[2] is the batch/channel dim)
+                        is_batch = true;
                     }
                 }
                 if (m_node_dynamic_dims[node] != -1) {
-                    OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
-                                    "Dynamic dim value mismatch for IM2COL node: " + std::string(node->name) +
-                                        " and its src[1]: " + std::string(node->src[1]->name));
+                    if (is_batch) {
+                        OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
+                                        "Dynamic dim value mismatch for IM2COL node: " + std::string(node->name) +
+                                            " and its src[1]: " + std::string(node->src[1]->name));
+                    } else if (m_is_static && node->src[1]->ne[src_dyn] != node->ne[m_node_dynamic_dims[node]]) {
+                        m_node_dynamic_dims[node] = -1;
+                    }
                 }
             }
             break;
@@ -3800,17 +3821,23 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             m_node_dynamic_dims[node] = -1;
             if (m_node_dynamic_dims[node->src[1]] != -1) {
                 const int src_dyn = m_node_dynamic_dims[node->src[1]];
+                bool is_batch = false;
                 if (src_dyn == 0) {
                     m_node_dynamic_dims[node] = 1;  // IW -> OW
                 } else if (src_dyn == 1) {
                     m_node_dynamic_dims[node] = 2;  // IH -> OH
                 } else if (src_dyn == 3) {
                     m_node_dynamic_dims[node] = 3;  // N  -> N
+                    is_batch = true;
                 }
                 if (m_node_dynamic_dims[node] != -1) {
-                    OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
-                                    "Dynamic dim value mismatch for IM2COL_3D node: " + std::string(node->name) +
-                                        " and its src[1]: " + std::string(node->src[1]->name));
+                    if (is_batch) {
+                        OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
+                                        "Dynamic dim value mismatch for IM2COL_3D node: " + std::string(node->name) +
+                                            " and its src[1]: " + std::string(node->src[1]->name));
+                    } else if (m_is_static && node->src[1]->ne[src_dyn] != node->ne[m_node_dynamic_dims[node]]) {
+                        m_node_dynamic_dims[node] = -1;
+                    }
                 }
             }
             break;
