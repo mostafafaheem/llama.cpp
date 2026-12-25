@@ -6,6 +6,7 @@
 #include <openvino/core/partial_shape.hpp>
 #include <openvino/core/shape.hpp>
 #include <openvino/frontend/decoder.hpp>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -28,6 +29,13 @@ struct ModelExtraInputInfo {
     int64_t shape_axis = -1;
     // Optional model shape for runtime controls whose allocation changes per compute.
     PartialShape parameter_shape = PartialShape::dynamic();
+};
+
+// Per-layer virtual slice metadata for flat 1-D multi-layer KV buffers (e.g. Whisper).
+struct FlatKvNodeInfo {
+    std::string port_name;
+    int64_t n_heads = 0;
+    int64_t head_size = 0;
 };
 
 class GgmlDecoder : public DecoderBase {
@@ -149,6 +157,11 @@ public:
     virtual int32_t get_op_dynamic_dim(int node_idx) const = 0;
     virtual int32_t get_view_input_dynamic_dim(int node_idx, const std::string & name, size_t view_index) const = 0;
     virtual std::vector<int64_t> get_vision_reshape_pattern(int node_idx) const = 0;
+    virtual std::optional<FlatKvNodeInfo> get_flat_kv_node_info(int node_idx, int input_idx = -1) const {
+        (void) node_idx;
+        (void) input_idx;
+        return std::nullopt;
+    }
 };
 
 }  // namespace ggml

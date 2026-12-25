@@ -203,6 +203,31 @@ std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOv
     });
 }
 
+// Per-layer virtual slice over a flat 1-D multi-layer KV buffer (e.g. Whisper kv_self/kv_cross).
+// Input and output ports share the same cached RemoteTensor/ov::Tensor so StatelessKV runs in place.
+std::optional<ov::Tensor> try_make_flat_kv_slice_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
+                                                        const std::string & name) {
+    auto slice = ggml_decoder->get_flat_kv_slice(name);
+    if (!slice.has_value()) {
+        return std::nullopt;
+    }
+    uint8_t * ptr = static_cast<uint8_t *>(slice->base->data) + slice->byte_offset;
+    const size_t buffer_ctx_id =
+        slice->base->buffer != nullptr ? ggml_backend_openvino_buffer_get_ctx_id(slice->base->buffer) : 0;
+    return ggml_decoder->cached_kv_slice_tensor(name, slice->base, slice->byte_offset, buffer_ctx_id, slice->type,
+                                                slice->runtime_shape, [&]() -> ov::Tensor {
+                                                    if (ggml_openvino_buffer_is_remote(slice->base)) {
+                                                        auto remote_context =
+                                                            ggml_openvino_get_remote_context(ggml_decoder->device);
+                                                        auto gpu_context =
+                                                            remote_context->as<ov::intel_gpu::ocl::ClContext>();
+                                                        return gpu_context.create_tensor(slice->type,
+                                                                                         slice->runtime_shape, ptr);
+                                                    }
+                                                    return ov::Tensor(slice->type, slice->runtime_shape, ptr);
+                                                });
+}
+
 // For a KV cache in the 4-D layout (GgmlOvDecoder::is_kvcache_4d), a [1, ctx, n_heads_kv, head_size] tensor over the
 // whole cache. Its shape stays the same from one inference to the next, so the GPU plugin keeps writing the cache in
 // place and reading it without a copy.
@@ -353,6 +378,13 @@ static std::string compiled_graph_key(const ggml_cgraph * graph,
         append_string(input.second.shape_source);
         append(input.second.shape_axis);
     }
+    for (const auto & [name, slice] : decoder.get_flat_kv_slices()) {
+        append_string(name);
+        append(slice.is_input);
+        append(slice.is_output);
+        append_string(slice.type.get_type_name());
+        append_string(slice.model_shape.to_string());
+    }
     // Without an allocation generation, pointer reuse could select stale weights.
     // Such graphs still get private requests; they simply do not share compilation.
     return disk_cache || has_weight_buffer_id ? key : std::string{};
@@ -401,6 +433,13 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
     for (const auto & [name, tensor] : decoder.get_model_outputs()) {
         append_string(name);
         append(tensor->type);
+    }
+    for (const auto & [name, slice] : decoder.get_flat_kv_slices()) {
+        append_string(name);
+        append(slice.is_input);
+        append(slice.is_output);
+        append_string(slice.type.get_type_name());
+        append_string(slice.model_shape.to_string());
     }
     for (const auto & [name, input] : decoder.get_model_extra_inputs()) {
         append_string(name);
@@ -552,6 +591,14 @@ static bool compiled_model_matches_graph(const ov::CompiledModel & model,
         const auto prefix = get_compact_bank_output_prefix(name);
         auto graph_it = prefix.empty() ? graph_outputs.find(name) : graph_outputs.find(name.substr(prefix.size()));
         if (graph_it == graph_outputs.end()) {
+            if (auto slice = decoder.get_flat_kv_slice(name); slice.has_value() && slice->is_output) {
+                const auto & port = model.output(i);
+                if (port.get_element_type() != slice->type ||
+                    !port.get_partial_shape().compatible(slice->model_shape)) {
+                    return false;
+                }
+                continue;
+            }
             if (name.compare(0, 8, "__debug_") != 0) {
                 return false;
             }
@@ -670,22 +717,11 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
         output_shape = infer_request->get_output_tensor(output_index).get_shape();
         output_data = kv_bind_ptr(output_data, output_type, output_shape);
     } else {
-        // For a CPY into a padded view_src (e.g. a padded KV cache buffer), the
-        // OV ScatterUpdate node outputs the full view_src shape, not the CPY node's
-        // own (smaller) shape.  Using the CPY shape here causes set_output_tensor to
-        // fail with a shape-incompatibility error.  Use view_src's shape and data
-        // pointer instead so the OV tensor matches the model output exactly.
-        if (ggml_tensor->op == GGML_OP_CPY && ggml_tensor->view_src != nullptr &&
-            ggml_nbytes(ggml_tensor) != ggml_nbytes(ggml_tensor->view_src)) {
-            output_shape = GgmlOvDecoder::get_shape(ggml_tensor->view_src);
-            output_data = ggml_tensor->view_src->data;
-        } else {
-            output_shape = GgmlOvDecoder::get_shape(ggml_tensor);
-            if (ggml_tensor->op == GGML_OP_GATED_DELTA_NET && ggml_tensor->op_params[0] > 1) {
-                const auto * value = ggml_tensor->src[2];
-                const int64_t valid_count = std::min<int64_t>(value->ne[2], ggml_tensor->op_params[0]);
-                output_shape[2] = (value->ne[2] + valid_count * value->ne[0]) * value->ne[3];
-            }
+        output_shape = GgmlOvDecoder::get_shape(ggml_tensor);
+        if (ggml_tensor->op == GGML_OP_GATED_DELTA_NET && ggml_tensor->op_params[0] > 1) {
+            const auto * value = ggml_tensor->src[2];
+            const int64_t valid_count = std::min<int64_t>(value->ne[2], ggml_tensor->op_params[0]);
+            output_shape[2] = (value->ne[2] + valid_count * value->ne[0]) * value->ne[3];
         }
     }
 
@@ -797,6 +833,10 @@ ov::Tensor make_contiguous_split_input_tensor(const struct ggml_tensor * ggml_te
 }
 
 ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const std::string & name) {
+    if (auto flat_kv = try_make_flat_kv_slice_tensor(ggml_decoder, name)) {
+        return *flat_kv;
+    }
+
     const auto * ggml_tensor = ggml_decoder->get_input_ggml_tensor(name);
 
     if (name == "rs_active_rows") {
@@ -928,6 +968,13 @@ ov::Tensor get_ov_input_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decod
             std::copy(values.begin(), values.end(), input_tensor.data<int32_t>());
         } else if (param_name == "rs_replay_commit_live") {
             *input_tensor.data<int32_t>() = extra_input->second.value != 0;
+        } else if (param_name == "kv_write_indices") {
+            auto * data = input_tensor.data<int64_t>();
+            const int64_t head = extra_input->second.value;
+            const size_t count = extra_input->second.shape[0];
+            for (size_t k = 0; k < count; ++k) {
+                data[k] = head + static_cast<int64_t>(k);
+            }
         } else {
             if (extra_input->second.type == ov::element::i64) {
                 *input_tensor.data<int64_t>() = extra_input->second.value;
@@ -970,6 +1017,9 @@ static ov::Tensor make_host_rows_tensor(const ggml_tensor * node, size_t first, 
 ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                              const std::string & param_name,
                                              int64_t row = 0) {
+    if (auto flat_kv = try_make_flat_kv_slice_tensor(ggml_decoder, param_name)) {
+        return *flat_kv;
+    }
     if (const auto * node = ggml_decoder->get_host_gather_rows(param_name)) {
         return make_host_rows_tensor(node, row, 1, 1);
     }
@@ -1051,12 +1101,29 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
 ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                               const std::string & param_name,
                                               int chunk_index) {
+    if (auto flat_kv = try_make_flat_kv_slice_tensor(ggml_decoder, param_name)) {
+        return *flat_kv;
+    }
     // NPU prompt processing stage
     const size_t input_len = ggml_decoder->get_input_len();
     const size_t chunk_size = ggml_decoder->m_prefill_chunk_size;
     const size_t chunk_valid_size = std::min(chunk_size, input_len - chunk_index * chunk_size);
     const size_t chunk_pad_size = chunk_size - chunk_valid_size;
 
+    if (param_name == "kv_write_indices") {
+        const auto & info = ggml_decoder->get_model_extra_inputs().at(param_name);
+        ov::Tensor input_tensor(ov::element::i64, ov::Shape{chunk_size});
+        auto * data = input_tensor.data<int64_t>();
+        const int64_t base_head = info.value + static_cast<int64_t>(chunk_index * chunk_size);
+        for (size_t k = 0; k < chunk_valid_size; ++k) {
+            data[k] = base_head + static_cast<int64_t>(k);
+        }
+        if (chunk_pad_size > 0) {
+            const int64_t pad_slot = std::max<int64_t>(ggml_decoder->get_ctx_per_seq() - 1, 0);
+            std::fill(data + chunk_valid_size, data + chunk_size, pad_slot);
+        }
+        return input_tensor;
+    }
     if (param_name == "chunk_valid_len") {
         ov::Tensor input_tensor(ov::element::i64, ov::Shape{1});
         *input_tensor.data<int64_t>() = (int64_t) chunk_valid_size;
@@ -1189,13 +1256,21 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
             if (ggml_tensor->type == GGML_TYPE_I32) {
                 int32_t last_value =
                     *((int32_t *) ggml_tensor->data + (chunk_index * chunk_size + chunk_valid_size - 1));
+                int32_t pad_value = last_value + 1;
+                if (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) && op->src[0] != nullptr && op->src[0]->ne[1] > 0) {
+                    pad_value = std::min<int32_t>(pad_value, static_cast<int32_t>(op->src[0]->ne[1] - 1));
+                }
                 int32_t * output_data = input_tensor.data<int32_t>();
-                std::fill(output_data + chunk_valid_size, output_data + chunk_size, last_value + 1);
+                std::fill(output_data + chunk_valid_size, output_data + chunk_size, pad_value);
             } else if (ggml_tensor->type == GGML_TYPE_I64) {
                 int64_t last_value =
                     *((int64_t *) ggml_tensor->data + (chunk_index * chunk_size + chunk_valid_size - 1));
+                int64_t pad_value = last_value + 1;
+                if (GgmlOvDecoder::is_inp_tok(ggml_tensor, op) && op->src[0] != nullptr && op->src[0]->ne[1] > 0) {
+                    pad_value = std::min<int64_t>(pad_value, op->src[0]->ne[1] - 1);
+                }
                 int64_t * output_data = input_tensor.data<int64_t>();
-                std::fill(output_data + chunk_valid_size, output_data + chunk_size, last_value + 1);
+                std::fill(output_data + chunk_valid_size, output_data + chunk_size, pad_value);
             } else {
                 throw std::runtime_error("Unexpected tensor type for " + param_name);
             }
@@ -1419,6 +1494,9 @@ bool io_staging_enabled() {
 bool is_host_input(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder, const std::string & name) {
     if (ggml_decoder->get_model_extra_inputs().count(name) != 0) {
         return true;
+    }
+    if (ggml_decoder->get_flat_kv_slice(name).has_value()) {
+        return false;
     }
     const auto * t = ggml_decoder->get_input_ggml_tensor(name);
     return t != nullptr && !ggml_openvino_buffer_is_remote(t);
@@ -2514,6 +2592,13 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 prefix.empty() ? model_outputs.find(name) : model_outputs.find(name.substr(prefix.size()));
             if (model_output_it == model_outputs.end()) {
                 OPENVINO_ASSERT(prefix.empty(), "Missing GGML replay bank for ", name);
+                if (auto flat_kv = try_make_flat_kv_slice_tensor(ggml_decoder, name)) {
+                    auto & binding = out_bindings[i];
+                    const uint64_t id = ggml_decoder->take_last_kv_tensor_id();
+                    if (needs_bind(binding, *flat_kv, id)) {
+                        infer_request->set_output_tensor(i, *flat_kv);
+                    }
+                }
                 continue;
             }
             auto * ggml_tensor = model_output_it->second;
@@ -3037,7 +3122,8 @@ static std::vector<ov_static_variant_key> static_variant_keys(const static_graph
     const int ctx = a.m_params.ctx_per_seq;
     std::vector<int> windows;
     if (prefill) {
-        windows = ggml_openvino_kv_slice_enabled() && !a.m_params.is_cacheless_attn ?
+        windows = ggml_openvino_kv_slice_enabled() && !a.m_params.is_cacheless_attn &&
+                          a.c_params.flat_kv_write_head < 0 ?
                       static_kv_windows(ctx, ggml_openvino_kv_slice_base()) :
                       std::vector<int>{a.c_params.attention_size};
     } else {
@@ -3420,12 +3506,13 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     std::tie(m_params, c_params) = GgmlOvDecoder::compute_llm_params(cgraph, is_static);
 
     const bool no_kv_cache = m_params.is_cacheless_attn;
+    const bool has_flat_kv = c_params.flat_kv_write_head >= 0;
     // An encoder without RoPE (BERT, with learned position embeddings) has no RoPE position input; its token count
-    // is the query length of its attention.
-    const auto * inp_pos = no_kv_cache ? find_inp_pos_tensor(cgraph) : get_inp_pos_tensor(cgraph);
-    const auto is_prefill = no_kv_cache ? true : get_is_prefill(cgraph, inp_pos);
+    // is the query length of its attention. Whisper decoders have flat KV without RoPE.
+    const auto * inp_pos = (no_kv_cache || has_flat_kv) ? find_inp_pos_tensor(cgraph) : get_inp_pos_tensor(cgraph);
     const int64_t input_tokens =
         inp_pos ? get_inp_pos_n_tokens(cgraph, inp_pos) : (c_params.input_len > 0 ? c_params.input_len : 1);
+    const auto is_prefill = no_kv_cache ? true : (inp_pos ? get_is_prefill(cgraph, inp_pos) : input_tokens > 1);
     if (no_kv_cache && c_params.input_len <= 0) {
         c_params.input_len = static_cast<int>(input_tokens);
     }
@@ -3441,7 +3528,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     // Decided by the first call of a graph; later calls follow entry->kv_only_prefill.
     // The output step runs the decode model of the KV window covering the output token (the full context without
     // decode KV windows).
-    const bool kv_only_prefill = !no_kv_cache && ggml_openvino_kv_only_prefill_enabled() && !g_kv_only_prefill_failed &&
+    const bool kv_only_prefill = !no_kv_cache && !has_flat_kv && ggml_openvino_kv_only_prefill_enabled() && !g_kv_only_prefill_failed &&
                                  !ggml_openvino_npu_hfa_prefill_enabled() && c_params.output_len <= 1 &&
                                  has_kv_shared_attention(cgraph) && !has_recurrent_state(cgraph);
     if (m_params.n_heads_kv == -1) {
@@ -3720,7 +3807,17 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 }
             }
 
+            struct chunked_output {
+                size_t output_index;
+                ggml_tensor * tensor;
+                size_t row_bytes;
+            };
+            std::vector<chunked_output> chunked_outputs;
             for (size_t i = 0; i < ov_output_names_local.size(); i++) {
+                if (auto flat_kv = try_make_flat_kv_slice_tensor(ggml_decoder, ov_output_names_local[i])) {
+                    infer_request->set_output_tensor(i, *flat_kv);
+                    continue;
+                }
                 const auto & model_outputs = ggml_decoder->get_model_outputs();
                 auto model_output_it = model_outputs.find(ov_output_names_local[i]);
                 if (model_output_it == model_outputs.end()) {
@@ -3735,6 +3832,27 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 if (is_vt_rows_output(ov_output_names_local[i])) {
                     continue;
                 }
+                const auto expected_shape = infer_request->get_output_tensor(i).get_shape();
+                const auto out_type = ggml_decoder->get_ov_type(ggml_tensor);
+                const size_t expected_bytes = ov::shape_size(expected_shape) * out_type.size();
+                const size_t ggml_bytes = ggml_nbytes(ggml_tensor);
+                if (expected_bytes != ggml_bytes && expected_shape.size() == 4 &&
+                    expected_shape[2] == static_cast<size_t>(prefill_chunk_size)) {
+                    const size_t row_bytes =
+                        (ov::shape_size(expected_shape) / static_cast<size_t>(prefill_chunk_size)) * out_type.size();
+                    if (ggml_bytes != static_cast<size_t>(inp_len) * row_bytes) {
+                        throw std::runtime_error("ggml-openvino: static prefill output " + ov_output_names_local[i] +
+                                                 " size mismatch: expected " + std::to_string(inp_len * row_bytes) +
+                                                 " bytes, got " + std::to_string(ggml_bytes));
+                    }
+                    auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names_local[i]];
+                    if (!scratch || scratch.get_element_type() != out_type || scratch.get_shape() != expected_shape) {
+                        scratch = ov::Tensor(out_type, expected_shape);
+                    }
+                    infer_request->set_output_tensor(i, scratch);
+                    chunked_outputs.push_back({i, ggml_tensor, row_bytes});
+                    continue;
+                }
                 auto output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
                 infer_request->set_output_tensor(i, output_tensor);
             }
@@ -3743,6 +3861,12 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             infer_request->infer();
             const int64_t chunk_infer_us = ggml_time_us() - ov_raw_infer_start;
             ov_raw_infer_total += chunk_infer_us;
+
+            for (const auto & co : chunked_outputs) {
+                const auto out_tensor = infer_request->get_output_tensor(co.output_index);
+                std::memcpy(static_cast<char *>(co.tensor->data) + chunk_start * co.row_bytes, out_tensor.data(),
+                            static_cast<size_t>(chunk_valid_len) * co.row_bytes);
+            }
 
             if (vt_rows) {
                 const size_t base_row = static_cast<size_t>(chunk_start);
@@ -3832,6 +3956,10 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                     }
                     const auto & model_outputs = ggml_decoder->get_model_outputs();
                     for (size_t i = 0; i < step.output_names.size(); i++) {
+                        if (auto flat_kv = try_make_flat_kv_slice_tensor(ggml_decoder, step.output_names[i])) {
+                            step_request->set_output_tensor(i, *flat_kv);
+                            continue;
+                        }
                         auto it = model_outputs.find(step.output_names[i]);
                         if (it == model_outputs.end() || ggml_nbytes(it->second) == 0) {
                             continue;
@@ -3887,6 +4015,10 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         }
 
         for (size_t i = 0; i < ov_output_names_local.size(); i++) {
+            if (auto flat_kv = try_make_flat_kv_slice_tensor(ggml_decoder, ov_output_names_local[i])) {
+                infer_request->set_output_tensor(i, *flat_kv);
+                continue;
+            }
             const auto & model_outputs = ggml_decoder->get_model_outputs();
             auto model_output_it = model_outputs.find(ov_output_names_local[i]);
             if (model_output_it == model_outputs.end()) {
@@ -4142,7 +4274,16 @@ bool is_model_splitted(ggml_cgraph * cgraph) {
 
 bool is_naive(ggml_cgraph * cgraph, bool is_static) {
     // Small graphs, and graphs without model weights (whole-graph op tests, -sm tensor reductions), are translated op by op; the model path relies on LLM graph patterns.
-    // A small graph with a weight matmul is a part of a model (-sm tensor gives 2 per layer). The dynamic path uses the model path for it; the static path needs a whole model.
+    // A small graph with a weight matmul (or conv via IM2COL + MUL_MAT, as in Whisper's conv frontend) is a part of a model. The dynamic path uses the model path for it; the static path needs a whole model.
+    auto is_weight_tensor = [](const ggml_tensor * t) {
+        while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
+            t = t->src[0];
+        }
+        if (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t != nullptr && t->buffer != nullptr && t->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    };
     constexpr int naive_graph_size_threshold = 20;
     int count = 0;
     bool has_weights = false;
@@ -4153,13 +4294,13 @@ bool is_naive(ggml_cgraph * cgraph, bool is_static) {
             count++;
         }
         for (int j = 0; j < GGML_MAX_SRC && !has_weights; j++) {
-            const ggml_tensor * src = node->src[j];
-            has_weights =
-                src != nullptr && src->buffer != nullptr && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+            has_weights = is_weight_tensor(node->src[j]);
         }
-        has_weight_matmul = has_weight_matmul || ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
-                                                  node->src[0]->buffer != nullptr &&
-                                                  node->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        has_weight_matmul =
+            has_weight_matmul ||
+            ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+             (is_weight_tensor(node->src[0]) || is_weight_tensor(node->src[1]))) ||
+            (node->op == GGML_OP_IM2COL && is_weight_tensor(node->src[0]));
     }
     return !has_weights || (count < naive_graph_size_threshold && (is_static || !has_weight_matmul));
 }

@@ -457,7 +457,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
     // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
     // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
-    h = fnv1a_u64(h, 31);
+    // Version 32 adds flat multi-layer KV slice support (dynamic and static) and folds post-MatMul scales to enable native horizontal FC fusion.
+    h = fnv1a_u64(h, 32);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
@@ -485,7 +486,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
-        h = fnv1a(h, node->name, strlen(node->name));
+        const std::string cname = ggml_openvino_canonical_node_name(node);
+        h = fnv1a(h, cname.data(), cname.size());
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
         // Older static image batches used chunk-sized IDs or host rows. Keep text-only blobs compatible.

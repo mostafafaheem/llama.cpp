@@ -55,8 +55,8 @@ struct graph_key {
     graph_key(const ggml_cgraph * cgraph, bool is_static, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
         if (n_nodes > 0) {
-            first_node_name = cgraph->nodes[0]->name;
-            last_node_name = cgraph->nodes[n_nodes - 1]->name;
+            first_node_name = ggml_openvino_canonical_node_name(cgraph->nodes[0]);
+            last_node_name = ggml_openvino_canonical_node_name(cgraph->nodes[n_nodes - 1]);
         }
 
         std::vector<const ggml_tensor *> graph_nodes(cgraph->nodes, cgraph->nodes + cgraph->n_nodes);
@@ -67,7 +67,7 @@ struct graph_key {
         std::unordered_set<const ggml_tensor *> dynamic_activation_inputs;
         std::vector<std::pair<size_t, const ggml_tensor *>> external_inputs;
         int64_t n_tokens = 0;
-        auto add_name = [this](const char * name) {
+        auto add_name = [this](std::string_view name) {
             names_hash ^= std::hash<std::string_view>{}(name) + 0x9e3779b9 + (names_hash << 6) + (names_hash >> 2);
         };
         for (int i = 0; i < n_leaves; ++i) {
@@ -75,7 +75,8 @@ struct graph_key {
         }
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
-            add_name(node->name);
+            const std::string cname = ggml_openvino_canonical_node_name(node);
+            add_name(cname);
             if (!is_static && node->op == GGML_OP_ROPE) {
                 n_tokens = node->src[1]->ne[0] / GgmlOvDecoder::get_inp_pos_n_planes(node);
             }

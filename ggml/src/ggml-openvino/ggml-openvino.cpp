@@ -1325,8 +1325,18 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     // Put kvcache on device memory for GPU (NPU memory is too small even for kvcache). Same for the speculative
     // decoding feature buffers (llama_context::layer_inp_dev / h_nextn_dev): every graph reads or writes the whole
     // buffer, so in host memory the plugin copies it to the device and back on every inference.
+    const size_t tensor_nbytes = ggml_nbytes(tensor);
+    const bool is_flat_kv_pair =
+        !ggml_openvino_is_static() &&
+        buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        tensor->name[0] == '\0' && tensor->op == GGML_OP_NONE && tensor->view_src == nullptr &&
+        (tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_F32) &&
+        tensor->ne[1] == 1 && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
+        tensor_nbytes >= 65536 && tensor_nbytes <= ctx->size / 2 && ctx->size - 2 * tensor_nbytes <= 4096;
     const bool is_device_state = strncmp(tensor->name, "cache_", 6) == 0 ||
-                                 strcmp(tensor->name, "layer_inp_dev") == 0 || strcmp(tensor->name, "h_nextn_dev") == 0;
+                                 strcmp(tensor->name, "layer_inp_dev") == 0 || strcmp(tensor->name, "h_nextn_dev") == 0 ||
+                                 is_flat_kv_pair;
     // Only the first tensor of a buffer moves it: the tensors set up before it would keep pointers into the old
     // allocation. A cache tensor that shares a buffer with other tensors stays in host memory.
     if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !is_stateful_enabled() &&

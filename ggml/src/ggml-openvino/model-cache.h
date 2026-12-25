@@ -12,6 +12,7 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -138,3 +139,28 @@ bool ggml_openvino_model_cache_weights_valid(const std::string & path);
 
 // Remove a weights file and its size record.
 void ggml_openvino_model_cache_remove_weights(const std::string & path);
+
+// ggml_format_name formats "<base->name> (view)..." (and "(copy...)", "(reshaped)", "(cont)",
+// "(permuted)", "(transposed)") at graph-build time; if the base leaf was unnamed until
+// ggml_backend_sched_alloc_graph() named it, the first graph starts with " (" while subsequent
+// graphs have "leaf_N (...". Prepending base->name restores the canonical (truncated) name.
+static inline std::string ggml_openvino_canonical_node_name(const ggml_tensor * node) {
+    if (node->name[0] == ' ' && node->name[1] == '(') {
+        const ggml_tensor * base = node->view_src;
+        if (!base) {
+            if (node->op == GGML_OP_CPY && node->src[1]) {
+                base = node->src[1]->view_src ? node->src[1]->view_src : node->src[1];
+            } else if (node->src[0]) {
+                base = node->src[0]->view_src ? node->src[0]->view_src : node->src[0];
+            }
+        }
+        if (base && base->name[0] != '\0') {
+            std::string out = std::string(base->name) + node->name;
+            if (out.size() >= GGML_MAX_NAME) {
+                out.resize(GGML_MAX_NAME - 1);
+            }
+            return out;
+        }
+    }
+    return std::string(node->name);
+}
