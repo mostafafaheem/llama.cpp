@@ -2052,9 +2052,16 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
             return it->second;
         }
         if (ctx->external_memory) {
-            // GGML_OPENVINO_SELF_CONTAINED_MMAP wraps the GGUF mmap, so the weights are never uploaded
-            // through set_tensor. Identify them from the same mapping set_tensor saw on the cold run.
+            // GGML_OPENVINO_SELF_CONTAINED_MMAP wraps the GGUF mmap. Compute and cache the fingerprint from the mapped file identity.
             const uint64_t fp = ggml_openvino_source_fingerprint(tensor->data, ggml_nbytes(tensor), ctx->source_mappings);
+            ctx->weight_fingerprints[tensor->data] = fp;
+            return fp;
+        }
+        if (!ctx->is_remote && !ggml_openvino_model_cache_only() && tensor->data != nullptr) {
+            // The caller uploaded/wrote weights before setting GGML_BACKEND_BUFFER_USAGE_WEIGHTS (e.g. whisper.cpp),
+            // so set_tensor did not record a fingerprint or repack them yet. Hash raw host bytes directly to avoid
+            // Windows VirtualQuery PTE walks on VirtualAlloc buffers and temp spill files under COMPILE_MEM_SPILL.
+            const uint64_t fp = ggml_openvino_content_fingerprint(tensor->data, ggml_nbytes(tensor));
             ctx->weight_fingerprints[tensor->data] = fp;
             return fp;
         }

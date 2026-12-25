@@ -322,6 +322,17 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
     return nullptr;
 }
 
+uint64_t ggml_openvino_content_fingerprint(const void * data, size_t size) {
+    uint64_t h = FNV_OFFSET;
+    const size_t head = std::min(size, WEIGHT_SAMPLE_BYTES);
+    h = fnv1a(h, data, head);
+    if (size > head) {
+        const size_t tail = std::min(size - head, WEIGHT_SAMPLE_BYTES);
+        h = fnv1a(h, static_cast<const uint8_t *>(data) + size - tail, tail);
+    }
+    return h;
+}
+
 uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::vector<ggml_openvino_source_mapping> & mappings) {
     if (const auto * m = ggml_openvino_find_source_mapping(data, size, mappings)) {
         return fnv1a_u64(m->identity, m->offset + reinterpret_cast<uintptr_t>(data) - m->begin);
@@ -332,14 +343,7 @@ uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::v
     if (ggml_openvino_model_cache_only() && size > MAX_UNMAPPED_WEIGHT_BYTES) {
         GGML_ABORT("ggml-openvino: could not identify mapped GGUF weight; use --load-mode mmap");
     }
-    uint64_t h = FNV_OFFSET;
-    const size_t head = std::min(size, WEIGHT_SAMPLE_BYTES);
-    h = fnv1a(h, data, head);
-    if (size > head) {
-        const size_t tail = std::min(size - head, WEIGHT_SAMPLE_BYTES);
-        h = fnv1a(h, static_cast<const uint8_t *>(data) + size - tail, tail);
-    }
-    return h;
+    return ggml_openvino_content_fingerprint(data, size);
 }
 
 std::string ggml_openvino_model_cache_dir() {
