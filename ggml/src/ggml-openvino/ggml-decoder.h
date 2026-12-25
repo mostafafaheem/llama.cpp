@@ -632,6 +632,12 @@ public:
     static std::string compute_op_type(const ggml_tensor * node);
     void add_extra_inputs();
 
+    struct FlatKvViewBinding {
+        const ggml_tensor * tensor = nullptr;
+        int64_t ne1 = 0;  // 0 for Pattern A reads where n_kv grows each token
+        size_t nb1 = 0;
+        size_t view_offs = 0;
+    };
     void update_io(ggml_cgraph * cgraph);
     bool is_bound_to(const ggml_cgraph * cgraph) const;
 
@@ -988,6 +994,10 @@ private:
     void validate_cgraph() const;
 
     ggml_cgraph * m_cgraph = nullptr;
+    // the tensors of m_cgraph that this decoder points at, for is_bound_to()
+    std::vector<const ggml_tensor *> m_graph_tensors;
+    // flat-KV view geometry captured in detect_flat_kv_patterns() so same-arena audio_ctx/n_ctx changes rebind
+    std::vector<FlatKvViewBinding> m_flat_kv_view_bindings;
     // static decoders only: the first node of m_cgraph that has a tensor as a source
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> m_first_user;
     void build_first_user();

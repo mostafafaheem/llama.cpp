@@ -147,6 +147,18 @@ struct graph_key {
                     input_srcs.push_back(std::move(shape));
                 }
             }
+            // On the static path, flat cross-attention KV slices (e.g. Whisper kv_cross) bake audio_ctx into Parameter shapes.
+            if (is_static && node->op == GGML_OP_FLASH_ATTN_EXT && node->src[3] == nullptr &&
+                node->src[1] != nullptr && node->src[1]->op == GGML_OP_VIEW && node->src[1]->view_src != nullptr) {
+                const auto * base = node->src[1]->view_src;
+                if (base->op == GGML_OP_NONE && base->view_src == nullptr && base->ne[1] == 1 &&
+                    base->ne[2] == 1 && base->ne[3] == 1) {
+                    const std::string tag = "flat_kv_cross:" + std::to_string(node->src[1]->ne[1]);
+                    if (std::find(input_srcs.begin(), input_srcs.end(), tag) == input_srcs.end()) {
+                        input_srcs.push_back(tag);
+                    }
+                }
+            }
         }
 
         // The decoder marks the token axis of external embedding inputs dynamic for all their consumers.
