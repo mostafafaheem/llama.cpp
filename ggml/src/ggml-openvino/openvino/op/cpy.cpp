@@ -24,6 +24,7 @@
 #include <openvino/op/shape_of.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/squeeze.hpp>
+#include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
 #include <vector>
 
@@ -368,6 +369,18 @@ OutputVector translate_cpy(const NodeContext & context) {
         auto info = context.get_flat_kv_node_info(-1);
         FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 6");
         auto src = input;
+        if (info->is_transposed_v) {
+            if (auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(src.get_node_shared_ptr())) {
+                src = tr->input_value(0);
+                if (auto rs = ov::as_type_ptr<ov::op::v1::Reshape>(src.get_node_shared_ptr());
+                    rs && rs->get_input_partial_shape(0) == rs->get_output_partial_shape(0)) {
+                    src = rs->input_value(0);
+                }
+            } else {
+                src = std::make_shared<ov::op::v1::Transpose>(
+                    src, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
+            }
+        }
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }
@@ -393,6 +406,18 @@ OutputVector translate_cpy(const NodeContext & context) {
         auto info = context.get_flat_kv_node_info(-1);
         FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 7");
         auto src = input;
+        if (info->is_transposed_v) {
+            if (auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(src.get_node_shared_ptr())) {
+                src = tr->input_value(0);
+                if (auto rs = ov::as_type_ptr<ov::op::v1::Reshape>(src.get_node_shared_ptr());
+                    rs && rs->get_input_partial_shape(0) == rs->get_output_partial_shape(0)) {
+                    src = rs->input_value(0);
+                }
+            } else {
+                src = std::make_shared<ov::op::v1::Transpose>(
+                    src, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
+            }
+        }
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }

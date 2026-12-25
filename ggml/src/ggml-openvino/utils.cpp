@@ -3989,7 +3989,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             struct chunked_output {
                 size_t output_index;
                 ggml_tensor * tensor;
-                size_t row_bytes;
+                size_t outer_planes;
+                size_t inner_bytes;
             };
             struct flat_kv_append_output {
                 size_t output_index;
@@ -4031,22 +4032,35 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 const auto out_type = ggml_decoder->get_ov_type(ggml_tensor);
                 const size_t expected_bytes = ov::shape_size(expected_shape) * out_type.size();
                 const size_t ggml_bytes = ggml_nbytes(ggml_tensor);
-                if (expected_bytes != ggml_bytes && expected_shape.size() == 4 &&
-                    expected_shape[2] == static_cast<size_t>(prefill_chunk_size)) {
-                    const size_t row_bytes =
-                        (ov::shape_size(expected_shape) / static_cast<size_t>(prefill_chunk_size)) * out_type.size();
-                    if (ggml_bytes != static_cast<size_t>(inp_len) * row_bytes) {
-                        throw std::runtime_error("ggml-openvino: static prefill output " + ov_output_names_local[i] +
-                                                 " size mismatch: expected " + std::to_string(inp_len * row_bytes) +
-                                                 " bytes, got " + std::to_string(ggml_bytes));
+                if (expected_bytes != ggml_bytes && expected_shape.size() == 4) {
+                    const size_t chunk_sz = static_cast<size_t>(prefill_chunk_size);
+                    const bool axis2_match = expected_shape[2] == chunk_sz &&
+                                             ggml_tensor->ne[1] == inp_len &&
+                                             expected_shape[3] == static_cast<size_t>(ggml_tensor->ne[0]);
+                    const bool axis3_match = !axis2_match && expected_shape[3] == chunk_sz &&
+                                             ggml_tensor->ne[0] == inp_len &&
+                                             expected_shape[2] == static_cast<size_t>(ggml_tensor->ne[1]);
+                    if (axis2_match || axis3_match) {
+                        const size_t outer_planes = axis2_match ?
+                                                        expected_shape[0] * expected_shape[1] :
+                                                        expected_shape[0] * expected_shape[1] * expected_shape[2];
+                        const size_t inner_bytes = axis2_match ? expected_shape[3] * out_type.size() : out_type.size();
+                        const size_t row_bytes = outer_planes * inner_bytes;
+                        if (ggml_bytes != static_cast<size_t>(inp_len) * row_bytes) {
+                            throw std::runtime_error("ggml-openvino: static prefill output " +
+                                                     ov_output_names_local[i] + " size mismatch: expected " +
+                                                     std::to_string(inp_len * row_bytes) + " bytes, got " +
+                                                     std::to_string(ggml_bytes));
+                        }
+                        auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names_local[i]];
+                        if (!scratch || scratch.get_element_type() != out_type ||
+                            scratch.get_shape() != expected_shape) {
+                            scratch = ov::Tensor(out_type, expected_shape);
+                        }
+                        infer_request->set_output_tensor(i, scratch);
+                        chunked_outputs.push_back({i, ggml_tensor, outer_planes, inner_bytes});
+                        continue;
                     }
-                    auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names_local[i]];
-                    if (!scratch || scratch.get_element_type() != out_type || scratch.get_shape() != expected_shape) {
-                        scratch = ov::Tensor(out_type, expected_shape);
-                    }
-                    infer_request->set_output_tensor(i, scratch);
-                    chunked_outputs.push_back({i, ggml_tensor, row_bytes});
-                    continue;
                 }
                 auto output_tensor = create_ov_output_tensor(ggml_decoder, infer_request, i, ggml_tensor);
                 infer_request->set_output_tensor(i, output_tensor);
@@ -4069,8 +4083,15 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
 
             for (const auto & co : chunked_outputs) {
                 const auto out_tensor = infer_request->get_output_tensor(co.output_index);
-                std::memcpy(static_cast<char *>(co.tensor->data) + chunk_start * co.row_bytes, out_tensor.data(),
-                            static_cast<size_t>(chunk_valid_len) * co.row_bytes);
+                const char * src_base = static_cast<const char *>(out_tensor.data());
+                char * dst_base = static_cast<char *>(co.tensor->data);
+                const size_t copy_bytes = static_cast<size_t>(chunk_valid_len) * co.inner_bytes;
+                for (size_t p = 0; p < co.outer_planes; ++p) {
+                    std::memcpy(dst_base +
+                                    (p * static_cast<size_t>(inp_len) + static_cast<size_t>(chunk_start)) *
+                                        co.inner_bytes,
+                                src_base + p * static_cast<size_t>(prefill_chunk_size) * co.inner_bytes, copy_bytes);
+                }
             }
 
             if (vt_rows) {

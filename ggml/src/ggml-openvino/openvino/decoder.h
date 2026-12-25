@@ -36,7 +36,21 @@ struct FlatKvNodeInfo {
     std::string port_name;
     int64_t n_heads = 0;
     int64_t head_size = 0;
-    std::string write_port_name;  // non-empty for static append outputs (no ScatterUpdate)
+    std::string write_port_name;   // non-empty for static append outputs (no ScatterUpdate)
+    bool is_transposed_v = false;  // true when ggml CPY/MUL_MAT uses transposed V layout (-nfa)
+    bool is_self = false;          // true for Pattern A (self-attn), false for Pattern B/C (cross-attn)
+};
+
+struct FusedSdpaInfo {
+    std::string q_name;
+    std::string k_name;            // tensor_map key when !k_flat_kv.has_value()
+    std::string v_name;            // tensor_map key when !v_flat_kv.has_value()
+    std::string mask_name;         // empty if no mask
+    float scale = 1.0f;
+    bool v_is_transposed = false;  // true for cacheless encoder V = CPY(PERMUTE(1,2,0,3))
+    bool output_f16 = false;       // true when sole consumer chain is PERMUTE(0,2,1,3) -> CONT(F32)
+    std::optional<FlatKvNodeInfo> k_flat_kv;
+    std::optional<FlatKvNodeInfo> v_flat_kv;
 };
 
 class GgmlDecoder : public DecoderBase {
@@ -162,6 +176,14 @@ public:
         (void) node_idx;
         (void) input_idx;
         return std::nullopt;
+    }
+    virtual std::optional<FusedSdpaInfo> get_fused_sdpa_info(int node_idx) const {
+        (void) node_idx;
+        return std::nullopt;
+    }
+    virtual bool is_fused_sdpa_skipped(int node_idx) const {
+        (void) node_idx;
+        return false;
     }
 };
 
