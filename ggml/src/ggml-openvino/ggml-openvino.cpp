@@ -388,6 +388,8 @@ struct ggml_backend_openvino_buffer_context {
     std::map<ggml_tensor *, std::unique_ptr<ggml_openvino_extra_base>> tensor_extras;
     std::map<const void *, uint64_t> weight_fingerprints;
     std::vector<ggml_openvino_source_mapping> source_mappings;
+    // Flat 1-D transposed-V KV tensors written in OpenVINO token-major layout (-nfa).
+    std::unordered_set<const void *> flat_kv_token_major_ptrs;
 
     // data is in the weight buffer registry
     bool weight_registered = false;
@@ -1437,6 +1439,7 @@ static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buf
                                                        size_t size) {
     GGML_ASSERT(tensor != nullptr && tensor->data != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    ctx->flat_kv_token_major_ptrs.erase(tensor->data);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, tensor, offset, nullptr, size, false);
     }
@@ -1678,6 +1681,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         }
     } else {
         // Non-weight tensor (KV cache, activations, etc.) - copy data. test-backend-ops also goes here
+        ctx->flat_kv_token_major_ptrs.erase(tensor->data);
         if (is_weight_buffer) {
             ggml_openvino_spill_before_weight_write(ctx, data, size);
         }
@@ -1795,6 +1799,7 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
                                                     ggml_tensor * dst) {
     GGML_ASSERT(src != nullptr && dst != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
+    ctx->flat_kv_token_major_ptrs.erase(dst->data);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, dst, 0, nullptr, ggml_nbytes(dst), false);
     }
@@ -1831,6 +1836,7 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
 static void ggml_backend_openvino_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     GGML_ASSERT(ctx->data != nullptr);
+    ctx->flat_kv_token_major_ptrs.clear();
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, nullptr, 0, nullptr, ctx->size, false);
     }
@@ -2086,6 +2092,28 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
     }
     std::vector<ggml_openvino_source_mapping> mappings;
     return g_fallback_fingerprints[key] = ggml_openvino_source_fingerprint(tensor->data, ggml_nbytes(tensor), mappings);
+}
+
+void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base, bool token_major) {
+    if (base == nullptr || base->data == nullptr || base->buffer == nullptr ||
+        !ggml_backend_buffer_is_openvino(base->buffer)) {
+        return;
+    }
+    auto * ctx = static_cast<ggml_backend_openvino_buffer_context *>(base->buffer->context);
+    if (token_major) {
+        ctx->flat_kv_token_major_ptrs.insert(base->data);
+    } else {
+        ctx->flat_kv_token_major_ptrs.erase(base->data);
+    }
+}
+
+bool ggml_openvino_is_flat_kv_token_major(const ggml_tensor * base) {
+    if (base == nullptr || base->data == nullptr || base->buffer == nullptr ||
+        !ggml_backend_buffer_is_openvino(base->buffer)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_openvino_buffer_context *>(base->buffer->context);
+    return ctx->flat_kv_token_major_ptrs.count(base->data) != 0;
 }
 
 static void ggml_backend_openvino_free(ggml_backend_t backend) {

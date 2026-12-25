@@ -340,7 +340,7 @@ public:
     virtual std::set<std::string> get_cache_output_names() const override {
         std::set<std::string> names;
         for (const auto & name : m_model_output_names) {
-            if (m_flat_kv_slices.count(name) != 0) {
+            if (m_flat_kv_slices.count(name) != 0 || m_flat_kv_append_outputs.count(name) != 0) {
                 names.insert(name);
                 continue;
             }
@@ -503,31 +503,8 @@ public:
         return m_fused_sdpa_skipped_nodes.count(node_idx) != 0;
     }
 
-    static bool is_flat_kv_transposed_v_write(const ggml_tensor * node) {
-        if (node == nullptr || node->op != GGML_OP_CPY || node->view_src == nullptr || node->src[0] == nullptr ||
-            node->src[1] == nullptr) {
-            return false;
-        }
-        const ggml_tensor * base = node->view_src;
-        if (base->op != GGML_OP_NONE || base->view_src != nullptr || base->ne[0] <= 0 || base->ne[1] != 1 ||
-            base->ne[2] != 1 || base->ne[3] != 1 || base->buffer == nullptr ||
-            base->buffer->usage != GGML_BACKEND_BUFFER_USAGE_ANY || ggml_is_quantized(base->type)) {
-            return false;
-        }
-        const size_t elem_sz = ggml_type_size(base->type);
-        if (elem_sz == 0) {
-            return false;
-        }
-        const ggml_tensor * dst = node->src[1];
-        if (dst->op != GGML_OP_VIEW || dst->view_src != base || dst->type != base->type || dst->ne[2] != 1 ||
-            dst->ne[3] != 1 || dst->nb[0] != elem_sz || dst->nb[1] == 0 || dst->nb[1] % elem_sz != 0 ||
-            dst->nb[1] < static_cast<size_t>(dst->ne[0]) * elem_sz) {
-            return false;
-        }
-        const ggml_tensor * src0 = node->src[0];
-        return src0->op == GGML_OP_TRANSPOSE && src0->src[0] != nullptr && ggml_is_contiguous(src0->src[0]) &&
-               src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[0] == dst->ne[0] && src0->ne[1] == dst->ne[1];
-    }
+    static bool is_flat_kv_transposed_v_write(const ggml_tensor * node);
+    void mark_flat_kv_transposed_writes() const;
 
     // Reuse a cached ov::Tensor for a virtual flat-KV slice (keyed by port name).
     template <typename Make>
@@ -634,6 +611,7 @@ public:
 
     struct FlatKvViewBinding {
         const ggml_tensor * tensor = nullptr;
+        int64_t ne0 = 0;  // 0 for Pattern A reads where n_kv grows each token
         int64_t ne1 = 0;  // 0 for Pattern A reads where n_kv grows each token
         size_t nb1 = 0;
         size_t view_offs = 0;
@@ -1017,6 +995,7 @@ private:
     std::set<const ggml_tensor *> m_kvcache_4d;
     std::set<const ggml_tensor *> m_flat_kv_scratch_buffers;
     std::set<const ggml_tensor *> m_flat_kv_bases;
+    std::vector<const ggml_tensor *> m_flat_kv_transposed_write_bases;
     std::set<int> m_flat_kv_scratch_writes;
     std::set<int> m_flat_kv_scratch_reads;
     std::map<std::string, FlatKvSliceInfo> m_flat_kv_slices;

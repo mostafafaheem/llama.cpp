@@ -11,10 +11,12 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -143,8 +145,10 @@ void ggml_openvino_model_cache_remove_weights(const std::string & path);
 // ggml_format_name formats "<base->name> (view)..." (and "(copy...)", "(reshaped)", "(cont)",
 // "(permuted)", "(transposed)") at graph-build time; if the base leaf was unnamed until
 // ggml_backend_sched_alloc_graph() named it, the first graph starts with " (" while subsequent
-// graphs have "leaf_N (...". Prepending base->name restores the canonical (truncated) name.
-static inline std::string ggml_openvino_canonical_node_name(const ggml_tensor * node) {
+// graphs have "leaf_N (...". Prepending base->name restores the canonical (truncated) name
+// without heap allocation.
+static inline std::string_view ggml_openvino_canonical_node_name(const ggml_tensor * node,
+                                                                 char (&buf)[GGML_MAX_NAME]) {
     if (node->name[0] == ' ' && node->name[1] == '(') {
         const ggml_tensor * base = node->view_src;
         if (!base) {
@@ -155,12 +159,15 @@ static inline std::string ggml_openvino_canonical_node_name(const ggml_tensor * 
             }
         }
         if (base && base->name[0] != '\0') {
-            std::string out = std::string(base->name) + node->name;
-            if (out.size() >= GGML_MAX_NAME) {
-                out.resize(GGML_MAX_NAME - 1);
-            }
-            return out;
+            const size_t base_len = std::strlen(base->name);
+            const size_t node_len = std::strlen(node->name);
+            const size_t copy_base = std::min(base_len, static_cast<size_t>(GGML_MAX_NAME - 1));
+            const size_t copy_node = std::min(node_len, static_cast<size_t>(GGML_MAX_NAME - 1) - copy_base);
+            std::memcpy(buf, base->name, copy_base);
+            std::memcpy(buf + copy_base, node->name, copy_node);
+            buf[copy_base + copy_node] = '\0';
+            return std::string_view(buf, copy_base + copy_node);
         }
     }
-    return std::string(node->name);
+    return std::string_view(node->name);
 }

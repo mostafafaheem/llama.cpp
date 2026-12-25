@@ -362,14 +362,9 @@ OutputVector translate_cpy(const NodeContext & context) {
         return rename_outputs_with_suffix({src}, context.get_name());
     }
 
-    if (op_case == 6) {
-        // Per-layer 4-D virtual slice write into a flat multi-layer self-attention KV buffer (e.g. Whisper kv_self).
-        // Static NPU mode outputs the new KV rows directly for host writeback (avoiding SHAVE ScatterUpdate).
-        // Dynamic GPU mode emits ScatterUpdate(past, kv_write_indices, [1, -1, n_heads, head_size], {1}) for StatelessKVFusion.
-        auto info = context.get_flat_kv_node_info(-1);
-        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 6");
+    auto prepare_flat_kv_src = [&](const FlatKvNodeInfo & info) -> ov::Output<ov::Node> {
         auto src = input;
-        if (info->is_transposed_v) {
+        if (info.is_transposed_v) {
             if (auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(src.get_node_shared_ptr())) {
                 src = tr->input_value(0);
                 if (auto rs = ov::as_type_ptr<ov::op::v1::Reshape>(src.get_node_shared_ptr());
@@ -384,6 +379,16 @@ OutputVector translate_cpy(const NodeContext & context) {
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }
+        return src;
+    };
+
+    if (op_case == 6) {
+        // Per-layer 4-D virtual slice write into a flat multi-layer self-attention KV buffer (e.g. Whisper kv_self).
+        // Static NPU mode outputs the new KV rows directly for host writeback (avoiding SHAVE ScatterUpdate).
+        // Dynamic GPU mode emits ScatterUpdate(past, kv_write_indices, [1, -1, n_heads, head_size], {1}) for StatelessKVFusion.
+        auto info = context.get_flat_kv_node_info(-1);
+        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 6");
+        auto src = prepare_flat_kv_src(*info);
         auto data_4d = std::make_shared<ov::op::v1::Reshape>(
             src,
             ov::op::v0::Constant::create(ov::element::i64, {4},
@@ -405,23 +410,10 @@ OutputVector translate_cpy(const NodeContext & context) {
         // Write-only per-layer slice of a flat multi-layer KV buffer (e.g. Whisper cross precomputation).
         auto info = context.get_flat_kv_node_info(-1);
         FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 7");
-        auto src = input;
-        if (info->is_transposed_v) {
-            if (auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(src.get_node_shared_ptr())) {
-                src = tr->input_value(0);
-                if (auto rs = ov::as_type_ptr<ov::op::v1::Reshape>(src.get_node_shared_ptr());
-                    rs && rs->get_input_partial_shape(0) == rs->get_output_partial_shape(0)) {
-                    src = rs->input_value(0);
-                }
-            } else {
-                src = std::make_shared<ov::op::v1::Transpose>(
-                    src, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
-            }
+        auto src = prepare_flat_kv_src(*info);
+        if (src.get_node_shared_ptr() != input.get_node_shared_ptr()) {
+            src.get_node_shared_ptr()->set_friendly_name(info->port_name);
         }
-        if (src.get_element_type() != context.get_output_type()) {
-            src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
-        }
-        src.get_node_shared_ptr()->set_friendly_name(info->port_name);
         return {src};
     }
 

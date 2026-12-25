@@ -23,41 +23,12 @@
 #include <openvino/op/unsqueeze.hpp>
 #include <openvino/op/util/op_types.hpp>
 #include <openvino/op/util/precision_sensitive_attribute.hpp>
-#include <openvino/op/variadic_split.hpp>
 #include <vector>
 
 namespace ov {
 namespace frontend {
 namespace ggml {
 namespace op {
-
-static ov::Output<ov::Node> read_flat_kv_tensor(const NodeContext & context,
-                                                const FlatKvNodeInfo & info,
-                                                const ov::Output<ov::Node> & shared_perm = {},
-                                                const ov::Output<ov::Node> & shared_split_lengths = {}) {
-    auto perm = shared_perm.get_node() ? shared_perm :
-                                         ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-    if (info.is_self) {
-        if (context.is_static() && !info.write_port_name.empty()) {
-            auto kv_all = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{context.get_input(info.port_name), context.get_input(info.write_port_name)}, 1);
-            return std::make_shared<ov::op::v1::Transpose>(kv_all, perm);
-        }
-        if (context.is_static()) {
-            return std::make_shared<ov::op::v1::Transpose>(context.get_input(info.port_name), perm);
-        }
-        auto split_lengths = shared_split_lengths.get_node() ?
-                                 shared_split_lengths :
-                                 std::make_shared<ov::op::v0::Concat>(
-                                     ov::OutputVector{context.get_input("attention_size"),
-                                                      ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
-                                     0);
-        auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
-        auto split = std::make_shared<ov::op::v1::VariadicSplit>(context.get_input(info.port_name), axis, split_lengths);
-        return std::make_shared<ov::op::v1::Transpose>(split->output(0), perm);
-    }
-    return std::make_shared<ov::op::v1::Transpose>(context.get_input(info.port_name), perm);
-}
 
 OutputVector translate_mulmat(const NodeContext & context) {
     num_inputs_check(context, 2, 2);
@@ -69,22 +40,7 @@ OutputVector translate_mulmat(const NodeContext & context) {
         auto info = context.get_fused_sdpa_info();
         FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing fused SDPA metadata for MUL_MAT op_case 5");
 
-        auto q_raw = context.get_input(info->q_name);
-        ov::Output<ov::Node> q;
-        if (auto q_t = ov::as_type_ptr<ov::op::v1::Transpose>(q_raw.get_node_shared_ptr())) {
-            if (auto perm_c = ov::as_type_ptr<ov::op::v0::Constant>(q_t->input_value(1).get_node_shared_ptr())) {
-                ov::Output<ov::Node> q_in = q_t->input_value(0);
-                if (q_in.get_element_type() != ov::element::f16) {
-                    q_in = std::make_shared<ov::op::v0::Convert>(q_in, ov::element::f16);
-                }
-                q = std::make_shared<ov::op::v1::Transpose>(q_in, std::make_shared<ov::op::v0::Constant>(*perm_c));
-            }
-        }
-        if (!q.get_node()) {
-            q = q_raw.get_element_type() == ov::element::f16 ?
-                    q_raw :
-                    std::make_shared<ov::op::v0::Convert>(q_raw, ov::element::f16);
-        }
+        auto q = convert_q_to_f16(context.get_input(info->q_name));
 
         ov::Output<ov::Node> k;
         ov::Output<ov::Node> v;

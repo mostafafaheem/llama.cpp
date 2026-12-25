@@ -147,7 +147,7 @@ bool GgmlOvDecoder::is_bound_to(const ggml_cgraph * cgraph) const {
     }
     for (const auto & b : m_flat_kv_view_bindings) {
         if (b.tensor->view_offs != b.view_offs || b.tensor->nb[1] != b.nb1 ||
-            (b.ne1 != 0 && b.tensor->ne[1] != b.ne1)) {
+            (b.ne0 != 0 && b.tensor->ne[0] != b.ne0) || (b.ne1 != 0 && b.tensor->ne[1] != b.ne1)) {
             return false;
         }
     }
@@ -2496,9 +2496,43 @@ bool GgmlOvDecoder::node_is_used_as_src(const int node_idx) {
     return false;
 }
 
+bool GgmlOvDecoder::is_flat_kv_transposed_v_write(const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_CPY || node->view_src == nullptr || node->src[0] == nullptr ||
+        node->src[1] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * base = node->view_src;
+    if (base->op != GGML_OP_NONE || base->view_src != nullptr || base->ne[0] <= 0 || base->ne[1] != 1 ||
+        base->ne[2] != 1 || base->ne[3] != 1 || base->buffer == nullptr ||
+        base->buffer->usage != GGML_BACKEND_BUFFER_USAGE_ANY || !ggml_backend_buffer_is_openvino(base->buffer) ||
+        ggml_is_quantized(base->type)) {
+        return false;
+    }
+    const size_t elem_sz = ggml_type_size(base->type);
+    if (elem_sz == 0) {
+        return false;
+    }
+    const ggml_tensor * dst = node->src[1];
+    if (dst->op != GGML_OP_VIEW || dst->view_src != base || dst->type != base->type || dst->ne[2] != 1 ||
+        dst->ne[3] != 1 || dst->nb[0] != elem_sz || dst->nb[1] == 0 || dst->nb[1] % elem_sz != 0 ||
+        dst->nb[1] < static_cast<size_t>(dst->ne[0]) * elem_sz) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    return src0->op == GGML_OP_TRANSPOSE && src0->src[0] != nullptr && ggml_is_contiguous(src0->src[0]) &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[0] == dst->ne[0] && src0->ne[1] == dst->ne[1];
+}
+
+void GgmlOvDecoder::mark_flat_kv_transposed_writes() const {
+    for (const auto * base : m_flat_kv_transposed_write_bases) {
+        ggml_openvino_mark_flat_kv_token_major(base, true);
+    }
+}
+
 void GgmlOvDecoder::detect_flat_kv_patterns() {
     m_flat_kv_scratch_buffers.clear();
     m_flat_kv_bases.clear();
+    m_flat_kv_transposed_write_bases.clear();
     m_flat_kv_scratch_writes.clear();
     m_flat_kv_scratch_reads.clear();
     m_flat_kv_view_bindings.clear();
@@ -2508,6 +2542,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
     m_flat_kv_read_info.clear();
 
     if (m_naive || m_is_stateful || m_model_is_splitted || m_cgraph == nullptr) {
+        m_compute_params.flat_kv_write_head = -1;
+        m_compute_params.flat_kv_write_len = -1;
         return;
     }
 
@@ -2672,6 +2708,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
     int shared_write_len = -1;
     bool self_kv_conflict = false;
     std::vector<const ggml_tensor *> self_kv_bases;
+    std::vector<const ggml_tensor *> self_kv_trans_bases;
+    std::vector<FlatKvViewBinding> self_kv_view_bindings;
 
     for (const auto * base : candidates) {
         if (disqualified.count(base) != 0) {
@@ -2775,6 +2813,9 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
             }
             const int64_t n_ctx = ok ? static_cast<int64_t>(layer_stride_bytes / row_bytes) : 0;
             const bool is_trans = reads[0].is_transposed;
+            if (ok && is_trans && !ggml_backend_buffer_is_openvino(base->buffer)) {
+                ok = false;
+            }
             int64_t kv_head = -1;
             if (ok && n_kv <= n_ctx) {
                 for (size_t il = 0; il < n_layers; ++il) {
@@ -2827,6 +2868,9 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 if (!self_kv_conflict) {
                     m_flat_kv_bases.insert(base);
                     self_kv_bases.push_back(base);
+                    if (is_trans) {
+                        self_kv_trans_bases.push_back(base);
+                    }
                     const int64_t kv_window = (m_is_static && m_compute_params.attention_size > 0) ?
                                                   std::min<int64_t>(m_compute_params.attention_size, n_ctx) :
                                                   n_ctx;
@@ -2855,7 +2899,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                         m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, n_heads, head_size, out_port_name,
                                                                           is_trans, /*is_self=*/true};
                         const ggml_tensor * rv = m_cgraph->nodes[r.node_idx]->src[r.input_idx];
-                        m_flat_kv_view_bindings.push_back({rv, /*ne1=*/0, rv->nb[1], rv->view_offs});
+                        self_kv_view_bindings.push_back({rv, /*ne0=*/0, /*ne1=*/0, rv->nb[1], rv->view_offs});
                     }
                     continue;
                 }
@@ -2869,7 +2913,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
             for (const auto & r : reads) {
                 const size_t slice_bytes = static_cast<size_t>(r.n_kv * r.n_heads * r.head_size) * elem_sz;
                 if (r.has_mask || slice_bytes == 0 || r.view_offs < prev_end || r.view_offs + slice_bytes > total_bytes ||
-                    (r.is_transposed && r.stride_ctx != r.n_kv)) {
+                    (r.is_transposed && (r.stride_ctx != r.n_kv || !ggml_openvino_is_flat_kv_token_major(base)))) {
                     ok = false;
                     break;
                 }
@@ -2893,7 +2937,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                     m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, r.n_heads, r.head_size, "",
                                                                       r.is_transposed, /*is_self=*/false};
                     const ggml_tensor * rv = m_cgraph->nodes[r.node_idx]->src[r.input_idx];
-                    m_flat_kv_view_bindings.push_back({rv, rv->ne[1], rv->nb[1], rv->view_offs});
+                    m_flat_kv_view_bindings.push_back({rv, rv->ne[0], rv->ne[1], rv->nb[1], rv->view_offs});
                 }
                 continue;
             }
@@ -2903,17 +2947,23 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         if (reads.empty() && !writes.empty()) {
             bool ok = true;
             size_t prev_end = 0;
+            bool any_trans = false;
             for (const auto & w : writes) {
                 const size_t slice_bytes = static_cast<size_t>(w.n_tokens * w.n_state) * elem_sz;
                 if (slice_bytes == 0 || w.view_offs < prev_end || w.view_offs + slice_bytes > total_bytes ||
-                    (w.is_transposed && w.stride_ctx != w.n_tokens)) {
+                    (w.is_transposed && (w.stride_ctx != w.n_tokens || !ggml_backend_buffer_is_openvino(base->buffer)))) {
                     ok = false;
                     break;
                 }
+                any_trans = any_trans || w.is_transposed;
                 prev_end = w.view_offs + slice_bytes;
             }
             if (ok) {
                 m_flat_kv_bases.insert(base);
+                if (any_trans) {
+                    m_flat_kv_transposed_write_bases.push_back(base);
+                    ggml_openvino_mark_flat_kv_token_major(base, true);
+                }
                 for (size_t il = 0; il < writes.size(); ++il) {
                     const auto & w = writes[il];
                     const std::string port_name = base_name + "_layer_" + std::to_string(il);
@@ -2929,7 +2979,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                     m_flat_kv_write_info[w.node_idx] = {port_name, 0, w.n_state, "", w.is_transposed,
                                                         /*is_self=*/false};
                     const ggml_tensor * wv = m_cgraph->nodes[w.node_idx]->src[1];
-                    m_flat_kv_view_bindings.push_back({wv, wv->ne[1], wv->nb[1], wv->view_offs});
+                    m_flat_kv_view_bindings.push_back({wv, wv->ne[0], wv->ne[1], wv->nb[1], wv->view_offs});
                 }
                 continue;
             }
@@ -2941,6 +2991,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         for (const auto * base : self_kv_bases) {
             m_flat_kv_bases.erase(base);
         }
+        m_flat_kv_append_outputs.clear();
         for (auto it = m_flat_kv_slices.begin(); it != m_flat_kv_slices.end();) {
             if (it->second.is_input && it->second.is_output) {
                 it = m_flat_kv_slices.erase(it);
@@ -2962,9 +3013,20 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 ++it;
             }
         }
+        m_compute_params.flat_kv_write_head = -1;
+        m_compute_params.flat_kv_write_len = -1;
     } else if (shared_write_head >= 0 && shared_write_len > 0) {
+        m_flat_kv_view_bindings.insert(m_flat_kv_view_bindings.end(), self_kv_view_bindings.begin(),
+                                       self_kv_view_bindings.end());
+        for (const auto * base : self_kv_trans_bases) {
+            m_flat_kv_transposed_write_bases.push_back(base);
+            ggml_openvino_mark_flat_kv_token_major(base, true);
+        }
         m_compute_params.flat_kv_write_head = shared_write_head;
         m_compute_params.flat_kv_write_len = shared_write_len;
+    } else {
+        m_compute_params.flat_kv_write_head = -1;
+        m_compute_params.flat_kv_write_len = -1;
     }
 }
 

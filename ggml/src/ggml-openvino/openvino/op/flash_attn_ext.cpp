@@ -23,7 +23,6 @@
 #include <openvino/op/tile.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
-#include <openvino/op/variadic_split.hpp>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -106,69 +105,31 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         };
         k = reshape_kv_scratch(k);
         v = reshape_kv_scratch(v);
-    } else if (op_case == 2) {
-        // Per-layer 4-D virtual self-attention KV slice: updated by ScatterUpdate, read via VariadicSplit +
-        // Transpose so OpenVINO GPU's StatelessKVFusion updates the cache in place.
+    } else if (op_case == 2 || op_case == 3) {
+        // Per-layer 4-D virtual flat-KV slice: self-attention (op_case 2) or read-only cross-attention (op_case 3).
         auto k_info = context.get_flat_kv_node_info(1);
         auto v_info = context.get_flat_kv_node_info(2);
         FRONT_END_OP_CONVERSION_CHECK(k_info.has_value() && v_info.has_value(),
-                                      "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case 2");
-        if (context.is_static() && !k_info->write_port_name.empty()) {
-            auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-            auto k_all = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{context.get_input(k_info->port_name), context.get_input(k_info->write_port_name)}, 1);
-            auto v_all = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{context.get_input(v_info->port_name), context.get_input(v_info->write_port_name)}, 1);
-            k = std::make_shared<ov::op::v1::Transpose>(k_all, perm);
-            v = std::make_shared<ov::op::v1::Transpose>(v_all, perm);
-        } else if (context.is_static()) {
-            auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-            k = std::make_shared<ov::op::v1::Transpose>(context.get_input(k_info->port_name), perm);
-            v = std::make_shared<ov::op::v1::Transpose>(context.get_input(v_info->port_name), perm);
-        } else {
-            auto attention_size = context.get_input("attention_size");
-            auto split_lengths = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{attention_size, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})}, 0);
-            auto read_slice = [&](const std::string & port_name) {
-                auto kv = context.get_input(port_name);
-                auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
-                auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-                auto split = std::make_shared<ov::op::v1::VariadicSplit>(kv, axis, split_lengths);
-                return std::make_shared<ov::op::v1::Transpose>(split->output(0), perm);
-            };
-            k = read_slice(k_info->port_name);
-            v = read_slice(v_info->port_name);
+                                      "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case ", op_case);
+        ov::Output<ov::Node> shared_perm;
+        ov::Output<ov::Node> shared_split_lengths;
+        if (op_case == 2 && context.is_static()) {
+            shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+        } else if (op_case == 2) {
+            shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{context.get_input("attention_size"),
+                                 ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
+                0);
         }
-    } else if (op_case == 3) {
-        // Read-only per-layer 4-D virtual cross-attention KV slice: [1, n_audio_ctx, n_heads, head_size].
-        auto k_info = context.get_flat_kv_node_info(1);
-        auto v_info = context.get_flat_kv_node_info(2);
-        FRONT_END_OP_CONVERSION_CHECK(k_info.has_value() && v_info.has_value(),
-                                      "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case 3");
-        k = std::make_shared<ov::op::v1::Transpose>(context.get_input(k_info->port_name),
-                                                    ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
-        v = std::make_shared<ov::op::v1::Transpose>(context.get_input(v_info->port_name),
-                                                    ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+        k = read_flat_kv_tensor(context, *k_info, shared_perm, shared_split_lengths);
+        v = read_flat_kv_tensor(context, *v_info, shared_perm, shared_split_lengths);
     }
 
     float * params = reinterpret_cast<float *>(context.get_output_op_params());
     float scale = params[0];
     const float logit_softcap = params[2];
 
-    ov::Output<ov::Node> q;
-    if (auto q_t = ov::as_type_ptr<ov::op::v1::Transpose>(q_f32.get_node_shared_ptr())) {
-        if (auto perm_c = ov::as_type_ptr<ov::op::v0::Constant>(q_t->input_value(1).get_node_shared_ptr())) {
-            ov::Output<ov::Node> q_in = q_t->input_value(0);
-            if (q_in.get_element_type() != ov::element::f16) {
-                q_in = std::make_shared<ov::op::v0::Convert>(q_in, ov::element::f16);
-            }
-            auto fresh_perm = std::make_shared<ov::op::v0::Constant>(*perm_c);
-            q = std::make_shared<ov::op::v1::Transpose>(q_in, fresh_perm);
-        }
-    }
-    if (!q.get_node()) {
-        q = std::make_shared<ov::op::v0::Convert>(q_f32, ov::element::f16);
-    }
+    auto q = convert_q_to_f16(q_f32);
     auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<float>{scale});
 
     ov::Output<ov::Node> res;

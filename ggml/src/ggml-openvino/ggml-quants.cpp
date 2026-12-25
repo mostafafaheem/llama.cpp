@@ -1365,11 +1365,18 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
         const int64_t chunk_rows = 64;
         const size_t n_chunks = static_cast<size_t>((n_rows + chunk_rows - 1) / chunk_rows);
         if (n_chunks > 1) {
-            ov::parallel_for(n_chunks, [&](size_t ci) {
-                const int64_t r0 = static_cast<int64_t>(ci) * chunk_rows;
-                const int64_t rows = std::min(chunk_rows, n_rows - r0);
-                std::vector<float> scratch(static_cast<size_t>(rows * ne0));
-                process_chunk(r0, rows, scratch);
+            ov::parallel_nt(0, [&](const size_t ithr, const size_t nthr) {
+                const size_t begin = (n_chunks * ithr) / nthr;
+                const size_t end = (n_chunks * (ithr + 1)) / nthr;
+                if (begin >= end) {
+                    return;
+                }
+                std::vector<float> scratch(static_cast<size_t>(chunk_rows * ne0));
+                for (size_t ci = begin; ci < end; ++ci) {
+                    const int64_t r0 = static_cast<int64_t>(ci) * chunk_rows;
+                    const int64_t rows = std::min(chunk_rows, n_rows - r0);
+                    process_chunk(r0, rows, scratch);
+                }
             });
         } else {
             std::vector<float> scratch(static_cast<size_t>(n_rows * ne0));
