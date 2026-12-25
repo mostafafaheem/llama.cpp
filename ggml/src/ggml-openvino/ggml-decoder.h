@@ -462,6 +462,8 @@ public:
         ov::element::Type type;
         bool is_input = false;
         bool is_output = false;
+        bool is_static_append = false;
+        std::string output_port_name;
     };
 
     const std::map<std::string, FlatKvSliceInfo> & get_flat_kv_slices() const { return m_flat_kv_slices; }
@@ -472,6 +474,14 @@ public:
             return std::nullopt;
         }
         return it->second;
+    }
+
+    std::optional<FlatKvSliceInfo> get_flat_kv_append_slice(const std::string & output_name) const {
+        auto it = m_flat_kv_append_outputs.find(output_name);
+        if (it == m_flat_kv_append_outputs.end()) {
+            return std::nullopt;
+        }
+        return get_flat_kv_slice(it->second);
     }
 
     virtual std::optional<ov::frontend::ggml::FlatKvNodeInfo> get_flat_kv_node_info(int node_idx,
@@ -964,6 +974,7 @@ private:
     std::set<int> m_flat_kv_scratch_writes;
     std::set<int> m_flat_kv_scratch_reads;
     std::map<std::string, FlatKvSliceInfo> m_flat_kv_slices;
+    std::map<std::string, std::string> m_flat_kv_append_outputs;
     std::map<int, ov::frontend::ggml::FlatKvNodeInfo> m_flat_kv_write_info;
     std::map<std::pair<int, int>, ov::frontend::ggml::FlatKvNodeInfo> m_flat_kv_read_info;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not

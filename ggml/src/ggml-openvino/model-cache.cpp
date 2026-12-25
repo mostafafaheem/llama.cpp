@@ -458,7 +458,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
     // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
     // Version 32 adds flat multi-layer KV slice support (dynamic and static) and folds post-MatMul scales to enable native horizontal FC fusion.
-    h = fnv1a_u64(h, 32);
+    // Version 33 replaces static flat-KV ScatterUpdate with append + host writeback, window slicing, and small flat-KV prefill chunks.
+    h = fnv1a_u64(h, 33);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

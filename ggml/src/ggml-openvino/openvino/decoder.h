@@ -36,6 +36,7 @@ struct FlatKvNodeInfo {
     std::string port_name;
     int64_t n_heads = 0;
     int64_t head_size = 0;
+    std::string write_port_name;  // non-empty for static append outputs (no ScatterUpdate)
 };
 
 class GgmlDecoder : public DecoderBase {

@@ -363,19 +363,24 @@ OutputVector translate_cpy(const NodeContext & context) {
 
     if (op_case == 6) {
         // Per-layer 4-D virtual slice write into a flat multi-layer self-attention KV buffer (e.g. Whisper kv_self).
-        // Emits ScatterUpdate(past, kv_write_indices, [1, -1, n_heads, head_size], {1}) to match StatelessKVFusion.
+        // Static NPU mode outputs the new KV rows directly for host writeback (avoiding SHAVE ScatterUpdate).
+        // Dynamic GPU mode emits ScatterUpdate(past, kv_write_indices, [1, -1, n_heads, head_size], {1}) for StatelessKVFusion.
         auto info = context.get_flat_kv_node_info(-1);
         FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 6");
         auto src = input;
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }
-        auto past = context.get_input(info->port_name);
         auto data_4d = std::make_shared<ov::op::v1::Reshape>(
             src,
             ov::op::v0::Constant::create(ov::element::i64, {4},
                                          std::vector<int64_t>{1, -1, info->n_heads, info->head_size}),
             false);
+        if (context.is_static() && !info->write_port_name.empty()) {
+            data_4d->set_friendly_name(info->write_port_name);
+            return {data_4d};
+        }
+        auto past = context.get_input(info->port_name);
         auto indices = context.get_input("kv_write_indices");
         auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
         auto updated = std::make_shared<ov::op::v3::ScatterUpdate>(past, indices, data_4d, axis);

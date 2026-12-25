@@ -1837,7 +1837,9 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
         }
     }
     if (is_static && compute_params.flat_kv_write_head >= 0 && model_params.ctx_per_seq > 0) {
-        compute_params.attention_size = model_params.ctx_per_seq;
+        const int needed_rows = std::max(compute_params.attention_size,
+                                         compute_params.flat_kv_write_head + compute_params.flat_kv_write_len);
+        compute_params.attention_size = ggml_openvino_static_kv_window(needed_rows, model_params.ctx_per_seq, 256);
     }
     if (model_params.n_heads_kv == -1) {
         for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -1988,12 +1990,20 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
             int attention_size = swa_mask ? m_model_params.ctx_per_seq_swa * m_model_params.n_seq : m_model_params.ctx;
             // A cacheless (encoder) graph has no KV window: its mask spans its own tokens (ctx_per_seq is the mask
             // width), and attention_size stays unset.
-            const bool kv_window = !m_model_params.is_cacheless_attn &&
-                                   (m_is_prefill ? ggml_openvino_kv_slice_enabled() : ggml_openvino_npu_decode_bucket() > 0);
-            if (kv_window) {
-                attention_size = swa_mask ? m_compute_params.attention_size_swa : m_compute_params.attention_size;
+            if (m_compute_params.flat_kv_write_head >= 0) {
+                const int kv_window =
+                    m_compute_params.attention_size > 0 ? m_compute_params.attention_size : m_model_params.ctx;
+                const int t_static = m_is_prefill ? m_prefill_chunk_size : 1;
+                input_shape = ov::PartialShape{1, 1, t_static, kv_window + t_static};
+            } else {
+                const bool kv_window = !m_model_params.is_cacheless_attn &&
+                                       (m_is_prefill ? ggml_openvino_kv_slice_enabled() :
+                                                       ggml_openvino_npu_decode_bucket() > 0);
+                if (kv_window) {
+                    attention_size = swa_mask ? m_compute_params.attention_size_swa : m_compute_params.attention_size;
+                }
+                input_shape = ov::PartialShape{1, 1, m_is_prefill ? m_prefill_chunk_size : 1, attention_size};
             }
-            input_shape = ov::PartialShape{1, 1, m_is_prefill ? m_prefill_chunk_size : 1, attention_size};
         } else if (m_is_stateful) {
             input_shape = ov::PartialShape{1, 1, -1, -1};
         } else {
@@ -2209,8 +2219,9 @@ void GgmlOvDecoder::add_extra_inputs() {
         create_1d_input("token_len_per_seq", m_compute_params.token_len_per_seq);
     }
     // Flat multi-layer self-attention KV caches (e.g. Whisper kv_self) share a single kv_write_indices Parameter
-    // [n_tokens] across layers; whisper_kv_cache_find_slot() can write at an arbitrary kv_head inside the cache.
-    if (!m_flat_kv_write_info.empty() && m_compute_params.flat_kv_write_head >= 0 &&
+    // [n_tokens] across layers in dynamic mode; whisper_kv_cache_find_slot() can write at an arbitrary kv_head.
+    // Static mode uses append + host writeback instead, so it needs no kv_write_indices Parameter.
+    if (!m_is_static && !m_flat_kv_write_info.empty() && m_compute_params.flat_kv_write_head >= 0 &&
         m_compute_params.flat_kv_write_len > 0) {
         bool has_self_kv_write = false;
         for (const auto & [node_idx, info] : m_flat_kv_write_info) {
@@ -2221,8 +2232,7 @@ void GgmlOvDecoder::add_extra_inputs() {
             }
         }
         if (has_self_kv_write) {
-            const size_t write_len = m_is_static ? static_cast<size_t>(get_static_n_tokens()) :
-                                                   static_cast<size_t>(m_compute_params.flat_kv_write_len);
+            const size_t write_len = static_cast<size_t>(m_compute_params.flat_kv_write_len);
             m_model_extra_inputs["kv_write_indices"] = {
                 ov::element::i64,
                 ov::Shape{write_len},
@@ -2230,8 +2240,7 @@ void GgmlOvDecoder::add_extra_inputs() {
                 /*is_parameter=*/true,
                 {},
                 -1,
-                m_is_static ? ov::PartialShape{static_cast<int64_t>(write_len)} :
-                              ov::PartialShape{ov::Dimension::dynamic()}};
+                ov::PartialShape{ov::Dimension::dynamic()}};
         }
     }
     if (m_is_static && m_is_prefill && !m_model_params.is_cacheless_attn && ggml_openvino_npu_hfa_prefill_enabled()) {
@@ -2434,6 +2443,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
     m_flat_kv_scratch_writes.clear();
     m_flat_kv_scratch_reads.clear();
     m_flat_kv_slices.clear();
+    m_flat_kv_append_outputs.clear();
     m_flat_kv_write_info.clear();
     m_flat_kv_read_info.clear();
 
@@ -2693,22 +2703,31 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 if (!self_kv_conflict) {
                     m_flat_kv_bases.insert(base);
                     self_kv_bases.push_back(base);
+                    const int64_t kv_window = (m_is_static && m_compute_params.attention_size > 0) ?
+                                                  std::min<int64_t>(m_compute_params.attention_size, n_ctx) :
+                                                  n_ctx;
                     for (size_t il = 0; il < n_layers; ++il) {
                         const auto & r = reads[il];
                         const auto & w = writes[il];
                         const std::string port_name = base_name + "_layer_" + std::to_string(il);
+                        const std::string out_port_name = m_is_static ? port_name + "_new" : std::string();
                         m_flat_kv_slices[port_name] = {
                             base,
                             r.view_offs,
-                            ov::Shape{1, static_cast<size_t>(n_ctx), static_cast<size_t>(n_heads),
+                            ov::Shape{1, static_cast<size_t>(kv_window), static_cast<size_t>(n_heads),
                                       static_cast<size_t>(head_size)},
-                            m_is_static ? ov::PartialShape{1, n_ctx, n_heads, head_size} :
+                            m_is_static ? ov::PartialShape{1, kv_window, n_heads, head_size} :
                                           ov::PartialShape{1, ov::Dimension::dynamic(), n_heads, head_size},
                             ov_type,
                             /*is_input=*/true,
-                            /*is_output=*/true};
-                        m_flat_kv_write_info[w.node_idx] = {port_name, n_heads, head_size};
-                        m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, n_heads, head_size};
+                            /*is_output=*/true,
+                            /*is_static_append=*/m_is_static,
+                            out_port_name};
+                        if (m_is_static) {
+                            m_flat_kv_append_outputs[out_port_name] = port_name;
+                        }
+                        m_flat_kv_write_info[w.node_idx] = {port_name, n_heads, head_size, out_port_name};
+                        m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, n_heads, head_size, out_port_name};
                     }
                     continue;
                 }
@@ -2975,7 +2994,9 @@ void GgmlOvDecoder::compute_model_outputs() {
             continue;
         }
         if (auto write_it = m_flat_kv_write_info.find(node_n); write_it != m_flat_kv_write_info.end()) {
-            m_model_output_names.insert(write_it->second.port_name);
+            const std::string & out_name =
+                !write_it->second.write_port_name.empty() ? write_it->second.write_port_name : write_it->second.port_name;
+            m_model_output_names.insert(out_name);
             continue;
         }
         if (is_cpy_buffer_writeback(m_node_info_list[node_n])) {
@@ -3782,7 +3803,9 @@ std::vector<std::string> GgmlOvDecoder::get_output_names(int node_idx) const {
     const auto & info = m_node_info_list[node_idx];
     auto * node = info.node;
     if (auto write_it = m_flat_kv_write_info.find(node_idx); write_it != m_flat_kv_write_info.end()) {
-        return {write_it->second.port_name};
+        const std::string & out_name =
+            !write_it->second.write_port_name.empty() ? write_it->second.write_port_name : write_it->second.port_name;
+        return {out_name};
     }
     if (is_cpy_buffer_writeback(info)) {
         // Only readers inside this graph need a separate value for the written block.

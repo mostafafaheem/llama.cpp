@@ -113,7 +113,15 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         auto v_info = context.get_flat_kv_node_info(2);
         FRONT_END_OP_CONVERSION_CHECK(k_info.has_value() && v_info.has_value(),
                                       "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case 2");
-        if (context.is_static()) {
+        if (context.is_static() && !k_info->write_port_name.empty()) {
+            auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+            auto k_all = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{context.get_input(k_info->port_name), context.get_input(k_info->write_port_name)}, 1);
+            auto v_all = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{context.get_input(v_info->port_name), context.get_input(v_info->write_port_name)}, 1);
+            k = std::make_shared<ov::op::v1::Transpose>(k_all, perm);
+            v = std::make_shared<ov::op::v1::Transpose>(v_all, perm);
+        } else if (context.is_static()) {
             auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
             k = std::make_shared<ov::op::v1::Transpose>(context.get_input(k_info->port_name), perm);
             v = std::make_shared<ov::op::v1::Transpose>(context.get_input(v_info->port_name), perm);
