@@ -150,6 +150,10 @@ struct graph_key {
             if (GgmlOvDecoder::is_sampling_view(node)) {
                 input_srcs.push_back("sampling_row_" + std::string(node->name) + "#n" + std::to_string(i));
             }
+            if (GgmlOvDecoder::is_single_row_leaf_view(node, cgraph)) {
+                input_srcs.push_back("row_slice_view_" + std::string(node->name) + ":" + std::to_string(node->ne[0]) +
+                                     "#n" + std::to_string(i));
+            }
             // The output set is part of the model (one Result per output). Enabling outputs on an existing graph,
             // e.g. llama_set_embeddings_layer_inp() for a DFlash/DSpark drafter, changes only the flags.
             if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -200,6 +204,9 @@ struct graph_key {
         // The other inputs leave out the token count too, so prompts of different lengths share a model.
         // The dims of size 1 do not tell which one is the token dim, so one token keeps its own key.
         one_split_token = n_tokens == 1 && !external_inputs.empty();
+        if (!is_static && external_inputs.empty() && GgmlOvDecoder::is_static_single_token_graph(cgraph)) {
+            input_srcs.push_back("static_single_token");
+        }
         for (const auto & [index, src] : external_inputs) {
             const bool dynamic_tokens = dynamic_activation_inputs.count(src) != 0;
             // Other dims can have the size of the token dim, e.g. the used experts in [n_embd, n_expert_used, n_tokens]. The token dim is the last one.

@@ -66,6 +66,87 @@ OutputVector translate_view(const NodeContext & context) {
         return {context.get_input(0)};
     }
 
+    // Materialize a flat-plane 2D strided VIEW whose outer stride is not a multiple of its row
+    // stride (e.g. Parakeet's relative position shift: [n_frame, n_frame, n_head] with row stride
+    // pos_window over [n_frame, pos_window + 1, n_head]). Works identically in dynamic and static
+    // modes; any chained identity VIEW over this node passes through unchanged.
+    if (context.get_view_input_size(0) == 0) {
+        const auto src_ps = context.get_input_shape(0);
+        const auto dst_ps = context.get_output_shape();
+        const auto src_st = context.get_input_stride(0);
+        const auto dst_st = context.get_output_stride();
+        const auto in_ps = context.get_input(0).get_partial_shape();
+        if (src_ps.rank().is_static() && dst_ps.rank().is_static() && src_ps.rank().get_length() == 4 &&
+            dst_ps.rank().get_length() == 4 && src_ps.is_static() && dst_ps.is_static() && in_ps.is_static() &&
+            src_st.size() == 4 && dst_st.size() == 4 && context.get_input_type(0) == context.get_output_type()) {
+            const auto ss = src_ps.to_shape();
+            const auto dd = dst_ps.to_shape();
+            const size_t es = src_st[3];
+            const size_t voff = context.get_output_op_offset();
+            const bool src_contiguous =
+                in_ps.to_shape() == ss && es > 0 && ss[3] > 0 && dd[2] > 1 && dd[3] > 0 &&
+                src_st[2] == ss[3] * es && src_st[1] == ss[2] * src_st[2] && src_st[0] == ss[1] * src_st[1];
+            const bool outer_non_divisible =
+                (dd[1] > 1 && dst_st[2] > 0 && dst_st[1] % dst_st[2] != 0) ||
+                (dd[0] > 1 && dst_st[2] > 0 && dst_st[0] % dst_st[2] != 0);
+            if (src_contiguous && outer_non_divisible && dst_st[3] == es && dst_st[2] >= dd[3] * es &&
+                dst_st[2] % es == 0 && voff % es == 0 && dd[0] == ss[0] && dd[1] == ss[1] &&
+                (dd[1] <= 1 || dst_st[1] == src_st[1]) && (dd[0] <= 1 || dst_st[0] == src_st[0])) {
+                const int64_t rel_offs = static_cast<int64_t>(voff / es);
+                const int64_t row_stride = static_cast<int64_t>(dst_st[2] / es);
+                const int64_t plane_elems = static_cast<int64_t>(ss[2] * ss[3]);
+                const int64_t slice_end = rel_offs + static_cast<int64_t>(dd[2]) * row_stride;
+                if (slice_end <= plane_elems) {
+                    ov::Output<ov::Node> sliced_flat;
+                    if (rel_offs % static_cast<int64_t>(ss[3]) == 0 &&
+                        slice_end % static_cast<int64_t>(ss[3]) == 0) {
+                        const int64_t row_begin = rel_offs / static_cast<int64_t>(ss[3]);
+                        const int64_t row_end = slice_end / static_cast<int64_t>(ss[3]);
+                        if (row_begin == 0 && row_end == static_cast<int64_t>(ss[2])) {
+                            sliced_flat = context.get_input(0);
+                        } else {
+                            sliced_flat = std::make_shared<ov::op::v8::Slice>(
+                                context.get_input(0),
+                                ov::op::v0::Constant::create(ov::element::i64, {1}, {row_begin}),
+                                ov::op::v0::Constant::create(ov::element::i64, {1}, {row_end}),
+                                ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+                                ov::op::v0::Constant::create(ov::element::i64, {1}, {2}));
+                        }
+                    } else {
+                        auto flat = std::make_shared<ov::op::v1::Reshape>(
+                            context.get_input(0),
+                            ov::op::v0::Constant::create(
+                                ov::element::i64, {3},
+                                std::vector<int64_t>{static_cast<int64_t>(dd[0]), static_cast<int64_t>(dd[1]),
+                                                     plane_elems}),
+                            false);
+                        sliced_flat = std::make_shared<ov::op::v8::Slice>(
+                            flat, ov::op::v0::Constant::create(ov::element::i64, {1}, {rel_offs}),
+                            ov::op::v0::Constant::create(ov::element::i64, {1}, {slice_end}),
+                            ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+                            ov::op::v0::Constant::create(ov::element::i64, {1}, {2}));
+                    }
+                    auto grid = std::make_shared<ov::op::v1::Reshape>(
+                        sliced_flat,
+                        ov::op::v0::Constant::create(
+                            ov::element::i64, {4},
+                            std::vector<int64_t>{static_cast<int64_t>(dd[0]), static_cast<int64_t>(dd[1]),
+                                                 static_cast<int64_t>(dd[2]), row_stride}),
+                        false);
+                    ov::Output<ov::Node> out = grid;
+                    if (static_cast<int64_t>(dd[3]) < row_stride) {
+                        out = std::make_shared<ov::op::v8::Slice>(
+                            grid, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                            ov::op::v0::Constant::create(ov::element::i64, {1}, {static_cast<int64_t>(dd[3])}),
+                            ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+                            ov::op::v0::Constant::create(ov::element::i64, {1}, {3}));
+                    }
+                    return rename_outputs_with_suffix({out}, context.get_name());
+                }
+            }
+        }
+    }
+
     if (!context.is_static()) {
         // On the stateless/non-static path VIEW is normally a no-op (consumers re-slice).
         // EXCEPTION: the MoE expert aggregation slices each expert plane out of

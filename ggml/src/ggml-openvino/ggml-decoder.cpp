@@ -261,6 +261,76 @@ bool GgmlOvDecoder::is_rs_cache_gather(const ggml_tensor * node) {
            rows->src[0]->op == GGML_OP_NONE && (rows->ne[0] == 0 || rows->ne[0] == rows->src[0]->ne[0]);
 }
 
+bool GgmlOvDecoder::is_single_row_leaf_view(const ggml_tensor * node, const ggml_cgraph * cgraph) {
+    if (cgraph == nullptr || node == nullptr || node->op != GGML_OP_VIEW || node->src[0] == nullptr ||
+        (node->flags & GGML_TENSOR_FLAG_OUTPUT) || node->ne[0] <= 0 ||
+        node->ne[0] != node->src[0]->ne[0] || node->ne[1] != 1 || node->ne[2] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * src = node->src[0];
+    if (src->op != GGML_OP_NONE || src->view_src != nullptr || node->type != src->type ||
+        ggml_is_quantized(src->type) || !ggml_is_contiguous(src) || !ggml_is_contiguous(node) ||
+        src->ne[1] <= 1 || src->ne[2] != 1 || src->ne[3] != 1 || src->nb[1] == 0 ||
+        node->view_offs % src->nb[1] != 0 ||
+        node->view_offs / src->nb[1] >= static_cast<size_t>(src->ne[1]) ||
+        (src->buffer != nullptr && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) ||
+        strncmp(src->name, "cache_", 6) == 0 || is_recurrent_cache(src)) {
+        return false;
+    }
+    bool has_reader = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * user = cgraph->nodes[i];
+        if (user->op == GGML_OP_CPY && user->src[1] != nullptr &&
+            (user->src[1] == node || user->src[1] == src || user->src[1]->view_src == src)) {
+            return false;
+        }
+        if (user->op == GGML_OP_SET_ROWS && user->src[2] != nullptr &&
+            (user->src[2] == node || user->src[2] == src || user->src[2]->view_src == src)) {
+            return false;
+        }
+        if (user->view_src != nullptr && !ggml_op_is_empty(user->op) &&
+            (user->view_src == node || user->view_src == src)) {
+            return false;
+        }
+        if (user->op == GGML_OP_VIEW && user->src[0] == node) {
+            return false;
+        }
+        for (const ggml_tensor * s : user->src) {
+            if (s == node) {
+                has_reader = true;
+            }
+        }
+    }
+    return has_reader;
+}
+
+bool GgmlOvDecoder::is_static_single_token_graph(const ggml_cgraph * cgraph) {
+    if (cgraph == nullptr || cgraph->n_nodes == 0) {
+        return false;
+    }
+    bool has_single_tok = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_SOFT_MAX || node->op == GGML_OP_ROPE ||
+            node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_SSM_SCAN || node->op == GGML_OP_SSM_CONV ||
+            node->op == GGML_OP_GATED_DELTA_NET || node->op == GGML_OP_RWKV_WKV6 || node->op == GGML_OP_RWKV_WKV7) {
+            return false;
+        }
+        for (const ggml_tensor * src : node->src) {
+            if (src != nullptr && (strncmp(src->name, "cache_", 6) == 0 || is_recurrent_cache(src))) {
+                return false;
+            }
+        }
+        if (node->op == GGML_OP_GET_ROWS && node->src[1] != nullptr && is_inp_tok(node->src[1], node)) {
+            if (ggml_nelements(node->src[1]) != 1) {
+                return false;
+            }
+            has_single_tok = true;
+        }
+    }
+    return has_single_tok;
+}
+
 bool GgmlOvDecoder::is_rs_cache_read(const ggml_cgraph * cgraph, const ggml_tensor * node) {
     if (node == nullptr || node->op != GGML_OP_VIEW || node->src[0] == nullptr || node->src[0]->op != GGML_OP_RESHAPE ||
         !is_recurrent_cache(node->src[0]->src[0]) || node->ne[0] != node->src[0]->ne[0] || node->ne[1] < 1 ||
@@ -515,6 +585,19 @@ void GgmlOvDecoder::set_input_output() {
     m_graph_tensors = get_graph_tensors(m_cgraph);
     m_moe_tiled_replaced.clear();
     m_has_moe_block = false;
+    m_row_slice_views.clear();
+    m_row_slice_view_nodes.clear();
+    m_is_static_single_token = !m_naive && !m_is_static && !m_model_is_splitted && m_model_params.is_cacheless_attn &&
+                               is_static_single_token_graph(m_cgraph);
+    if (!m_naive && !m_is_stateful) {
+        for (int node_n = 0; node_n < m_cgraph->n_nodes; node_n++) {
+            const auto * node = m_cgraph->nodes[node_n];
+            if (is_single_row_leaf_view(node, m_cgraph)) {
+                m_row_slice_views[get_tensor_ov_name(m_cgraph, node)] = node;
+                m_row_slice_view_nodes.insert(node);
+            }
+        }
+    }
     for (int node_n = 0; node_n < m_cgraph->n_nodes; node_n++) {
         auto * node = m_cgraph->nodes[node_n];
 
@@ -542,7 +625,7 @@ void GgmlOvDecoder::set_input_output() {
             current_node_info.node_inputs[src_name] = src;
             current_node_info.node_inputs_names.push_back(src_name);
 
-            if (src->op == GGML_OP_VIEW) {
+            if (src->op == GGML_OP_VIEW && m_row_slice_view_nodes.count(src) == 0) {
                 // Traverse upward through nested VIEW operations
                 std::remove_reference_t<decltype(current_node_info.node_inputs_views[src_name])> view_chain;
                 auto * current = src;
@@ -940,6 +1023,9 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
         break;
     }
     case GGML_OP_VIEW: {
+        if (m_row_slice_view_nodes.count(node) != 0) {
+            return 7;  // bound directly as a 1-row slice Parameter
+        }
         if (node->view_src != nullptr &&
             (m_flat_kv_scratch_buffers.count(node->view_src) != 0 || m_flat_kv_bases.count(node->view_src) != 0)) {
             return 7;  // handled directly by its flat-KV CPY / FLASH_ATTN_EXT consumers
@@ -2040,7 +2126,8 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
 
     if (is_inp_tok(input, op) || is_inp_pos(input, op)) {
         // tokens or positions
-        if (m_is_static && (m_model_params.is_cacheless_attn || is_inp_tok_broadcast(input, op))) {
+        if ((m_is_static && (m_model_params.is_cacheless_attn || is_inp_tok_broadcast(input, op))) ||
+            (m_is_static_single_token && is_inp_tok(input, op))) {
             input_shape = ov::PartialShape{get_shape(input)};
         } else {
             int len = m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1;
@@ -2072,10 +2159,14 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
                                     ov::PartialShape{1, 1, -1, -1};
 
     } else if (is_inp_scale_rows(input, op)) {
-        input_shape = ov::PartialShape{1, 1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, 1};
+        input_shape = m_is_static && m_model_params.is_cacheless_attn ?
+                          ov::PartialShape{get_shape(input)} :
+                          ov::PartialShape{1, 1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, 1};
 
     } else if (is_inp_attn_scale(input, op)) {
-        input_shape = ov::PartialShape{1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, 1, 1};
+        input_shape = m_is_static && m_model_params.is_cacheless_attn ?
+                          ov::PartialShape{get_shape(input)} :
+                          ov::PartialShape{1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, 1, 1};
 
     } else if (is_inp_mask(input, op)) {
         // mask
@@ -3249,6 +3340,12 @@ void GgmlOvDecoder::compute_model_inputs() {
     const std::unordered_set<const ggml_tensor *> graph_nodes(m_cgraph->nodes, m_cgraph->nodes + m_cgraph->n_nodes);
     for (int i = 0; i < m_cgraph->n_nodes; i++) {
         ggml_tensor * node = m_cgraph->nodes[i];
+        if (m_row_slice_view_nodes.count(node) != 0) {
+            std::string node_name = get_tensor_ov_name(m_cgraph, node);
+            m_inputs[node_name] = node;
+            m_model_inputs[node_name] = {get_ov_type(node), ov::PartialShape{1, 1, 1, node->ne[0]}};
+            continue;
+        }
         // the node op is NONE means this node maybe as input of later nodes, we should add it to model inputs for this node.
         if (node->op == GGML_OP_NONE && node_is_used_as_src(i)) {
             std::string node_name = get_tensor_ov_name(m_cgraph, node);
@@ -4360,13 +4457,19 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
         if (m_node_dynamic_dims.count(node)) {
             return;
         }
+        if (m_row_slice_view_nodes.count(node) != 0) {
+            m_node_dynamic_dims[node] = -1;
+            return;
+        }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             ggml_tensor * src = node->src[i];
             if (src == nullptr) {
                 continue;
             }
             if (is_inp_tok(src, node) || is_inp_pos(src, node) || is_get_rows_input_idx(src, node)) {
-                m_node_dynamic_dims[src] = m_is_static && is_inp_tok_broadcast(src, node) ? -1 : 0;
+                m_node_dynamic_dims[src] =
+                    (m_is_static && is_inp_tok_broadcast(src, node)) ||
+                    (m_is_static_single_token && is_inp_tok(src, node)) ? -1 : 0;
                 continue;
             }
             if (is_inp_scale_rows(src, node) || is_inp_embd_leaf(src, node)) {

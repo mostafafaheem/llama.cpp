@@ -505,6 +505,11 @@ public:
     void mark_flat_kv_transposed_writes() const;
 
     // Reuse a cached ov::Tensor for a virtual flat-KV slice (keyed by port name and backing pointer).
+    const ggml_tensor * get_row_slice_view(const std::string & port_name) const {
+        auto it = m_row_slice_views.find(port_name);
+        return it != m_row_slice_views.end() ? it->second : nullptr;
+    }
+
     template <typename Make>
     ov::Tensor cached_kv_slice_tensor_ptr(const std::string & port_name,
                                           const void * ptr,
@@ -736,6 +741,7 @@ public:
         return tensor && op->op == GGML_OP_MUL && tensor == op->src[1] &&
                (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->type == GGML_TYPE_F32 &&
                tensor->ne[0] == 1 && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
+               op->src[0] != nullptr && op->src[0]->op != GGML_OP_REPEAT &&
                op->src[0]->ne[1] == tensor->ne[1] && op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1;
     }
 
@@ -825,6 +831,14 @@ public:
                node->src[0]->op == GGML_OP_PAD && node->ne[0] == node->src[0]->ne[0] &&
                node->ne[1] == 1 && node->ne[2] == 1 && node->ne[3] == 1;
     }
+
+    // Read-only single-row view of a 2D contiguous non-weight leaf tensor (e.g. Parakeet's joint
+    // network selecting frame t_idx from enc_out). Bound directly as a 1-row slice Parameter.
+    static bool is_single_row_leaf_view(const ggml_tensor * node, const ggml_cgraph * cgraph);
+
+    // True when a dynamic cacheless non-attention graph (e.g. Parakeet's 1-token LSTM predictor)
+    // has a fixed single-token index input that should keep its static [1, 1, 1, 1] shape.
+    static bool is_static_single_token_graph(const ggml_cgraph * cgraph);
 
     static bool is_sampling_top_k(const ggml_tensor * node) {
         return node != nullptr && node->op == GGML_OP_TOP_K && node->src[0] != nullptr &&
@@ -1020,6 +1034,9 @@ private:
     std::map<std::pair<int, int>, ov::frontend::ggml::FlatKvNodeInfo> m_flat_kv_read_info;
     std::map<int, ov::frontend::ggml::FusedSdpaInfo> m_fused_sdpa_info;
     std::set<int> m_fused_sdpa_skipped_nodes;
+    std::unordered_map<std::string, const ggml_tensor *> m_row_slice_views;
+    std::unordered_set<const ggml_tensor *> m_row_slice_view_nodes;
+    bool m_is_static_single_token = false;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
     // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row
     // count (the output rows) differs from the one its static shape was derived with.

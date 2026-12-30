@@ -2768,6 +2768,43 @@ static bool is_row_span_view(const ggml_tensor * t) {
     return t->view_offs % es == 0 && t->view_offs / es + span <= (size_t) src->ne[0];
 }
 
+// A VIEW that reads a 2D strided submatrix [ne0, ne1] (with row stride nb[1] >= ne0 * es) from the
+// contiguous 2D inner plane [src->ne[0], src->ne[1]] inside each outer slice (e.g. Parakeet's
+// relative position shift). Outer strides match the source so nb[2] need not be a multiple of nb[1].
+// Also accepts an identity VIEW chained on top. Resolved in translate_view() for dynamic and static.
+static bool is_flat_plane_strided_view(const ggml_tensor * t) {
+    if (is_stateful_enabled() || t == nullptr || t->op != GGML_OP_VIEW || ggml_is_quantized(t->type)) {
+        return false;
+    }
+    const ggml_tensor * v = t;
+    while (v->src[0] != nullptr && v->src[0]->op == GGML_OP_VIEW &&
+           ggml_are_same_shape(v, v->src[0]) && v->view_offs == v->src[0]->view_offs &&
+           memcmp(v->nb, v->src[0]->nb, sizeof(v->nb)) == 0) {
+        v = v->src[0];
+    }
+    const ggml_tensor * src = v->src[0];
+    if (src == nullptr || src->op == GGML_OP_VIEW || src->view_offs != 0 || !ggml_is_contiguous(src) ||
+        v->type != src->type) {
+        return false;
+    }
+    const size_t es = ggml_type_size(v->type);
+    if (es == 0 || v->ne[0] <= 0 || v->ne[1] <= 1 || src->ne[0] <= 0 || src->ne[1] <= 0 ||
+        v->nb[0] != es || v->nb[1] < (size_t) v->ne[0] * es || v->nb[1] % es != 0) {
+        return false;
+    }
+    if (v->ne[2] != src->ne[2] || v->ne[3] != src->ne[3] ||
+        (v->ne[2] > 1 && v->nb[2] != src->nb[2]) || (v->ne[3] > 1 && v->nb[3] != src->nb[3])) {
+        return false;
+    }
+    if (v->view_offs % es != 0) {
+        return false;
+    }
+    const size_t rel_offs = v->view_offs / es;
+    const size_t row_stride = v->nb[1] / es;
+    const size_t plane_elems = (size_t) src->ne[0] * (size_t) src->ne[1];
+    return rel_offs + (size_t) v->ne[1] * row_stride <= plane_elems;
+}
+
 static bool has_non_contiguous_view_input(const ggml_tensor * op) {
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] == nullptr) {
@@ -3742,7 +3779,7 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         if (supported_types.find(src->type) == supported_types.end()) {
             return {false, "src[" + std::to_string(i) + "] type " + std::string(ggml_type_name(src->type)) + " is not supported"};
         }
-        if (!has_strides_on_element_grid(src) && !is_row_span_view(src) &&
+        if (!has_strides_on_element_grid(src) && !is_row_span_view(src) && !is_flat_plane_strided_view(src) &&
             !(i == 1 && GgmlOvDecoder::is_gdn_snapshot_writeback(op)) &&
             !(i == 2 && GgmlOvDecoder::is_conv_state_snapshot_writeback(op))) {
             return {false, "src[" + std::to_string(i) + "] strides are not multiples of each other"};
